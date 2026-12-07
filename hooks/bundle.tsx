@@ -4586,8 +4586,8 @@ export async function findGitBin($: EngineInterface): Promise<string> {
   candidates.push('C:/Program Files/Git/usr/bin')
 
   for (const c of candidates) {
-    const exists = await Promise.resolve().then(() => $.fs.stat(`${c}/sh.exe`)).then(() => true, () => false)
-    if (exists) {
+    const hasSh = await Promise.resolve().then(() => $.fs.stat(`${c}/sh.exe`)).then(() => true, () => false)
+    if (hasSh) {
       return c
     }
   }

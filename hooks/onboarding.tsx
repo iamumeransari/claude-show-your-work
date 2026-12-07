@@ -199,7 +199,7 @@ async function finishWelcome($: EngineInterface) {
   if (state.isWelcomed) return
   state.isWelcomed = true
   // Where pictures can't show yet, the tour waits for a session where they do.
-  if (state.canImage) await $.store.set('toured', true)
+  await $.store.set(state.canImage ? 'toured' : 'tourHeld', true)
   await startBackground($)
 }
 
@@ -445,9 +445,10 @@ export async function Tour($: EngineInterface, e: Parameters<EngineInterface['ui
   const media = mediaOf(s)
   if (state.isTourDone) return <Text dimColor>✓ Tour finished. /show-your-work tour shows it again.</Text>
   // Pictures can't show here: the notice says how to turn them on, and the
-  // tour runs again in the first session where they show.
+  // tour waits for the first session where they show. 'tourHeld' marks that
+  // wait; a stored 'toured' is never set back to false (#32).
   if (!state.canImage) {
-    if (!isTourHeld) { isTourHeld = true; void $.store.set('toured', false).catch(() => undefined) }
+    if (!isTourHeld) { isTourHeld = true; void $.store.set('tourHeld', true).catch(() => undefined) }
     const notice = splash ? await Viewer($, e, atStep(splash, state.tourSite), state.tourSite, false, { columns: viewport?.columns ?? 100, rows: Math.max(24, viewport?.rows ?? 40) }) : null
     return notice ?? <Text dimColor>Loading…</Text>
   }

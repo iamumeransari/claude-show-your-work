@@ -155,6 +155,9 @@ export const register: Register = on => {
       // An update keeps what it already ran: its updates and usage counts start
       // now, and only a fresh install waits for the welcome.
       const isUpdate = (await Promise.all(['welcomed', 'installId', 'updateCheckedAt'].map(key => $.store.get(key)))).some(value => value !== undefined && value !== null)
+      // A tour held for a session that draws doesn't open again in one that
+      // can't, such as the desktop app (#32).
+      if (!state.isWelcomed && !state.canImage && await $.store.get('tourHeld')) state.isWelcomed = true
       if (!state.isWelcomed && isUpdate) await startBackground($)
       if (state.isWelcomed) await startBackground($)
       else await openWelcome($)

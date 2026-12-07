@@ -4538,7 +4538,7 @@ export const fileUrl = (raw: string) => {
   // path's backslashes become slashes first.
   const path = /^[A-Za-z]:\\/.test(raw) ? raw.replace(/\\/g, '/') : raw
   const drive = /^[A-Za-z]:(?=\/)/.exec(path)?.[0] ?? ''
-  return `file://${drive ? '/' + drive : ''}${path.slice(drive.length).split('/').map(encodeURIComponent).join('/')}`
+  return `file://${drive ? `/${drive}` : ''}${path.slice(drive.length).split('/').map(encodeURIComponent).join('/')}`
 }
 
 // Windows: the Unix tools this plugin runs live in Git for Windows' usr/bin,
@@ -4551,7 +4551,7 @@ export function winArgv(argv: string[], gitBin: string): string[] {
   }
   const result = [`${gitBin}/${argv[0]}.exe`, ...argv.slice(1)]
   if (argv[0] === 'sh' && (argv[1] === '-c' || argv[1] === '-lc') && typeof argv[2] === 'string') {
-    result[2] = 'PATH="/usr/bin:$PATH"; ' + argv[2]
+    result[2] = `PATH="/usr/bin:$PATH"; ${argv[2]}`
   }
   return result
 }
@@ -4568,7 +4568,7 @@ export async function findGitBin($: EngineInterface): Promise<string> {
   if (gitBashPath) {
     const normalized = gitBashPath.replace(/\\/g, '/')
     const stripped = normalized.replace(/\/(usr\/)?bin\/(ba)?sh\.exe$/i, '')
-    candidates.push(stripped + '/usr/bin')
+    candidates.push(`${stripped}/usr/bin`)
   }
 
   const whereResult = await Promise.resolve().then(() => $.process.run(['where', 'git'])).catch(() => ({ stdout: '' }))
@@ -4579,15 +4579,15 @@ export async function findGitBin($: EngineInterface): Promise<string> {
     const normalized = trimmed.replace(/\\/g, '/')
     if (/\/(cmd|bin|mingw64\/bin)\/git\.exe$/i.test(normalized)) {
       const stripped = normalized.replace(/\/(cmd|bin|mingw64\/bin)\/git\.exe$/i, '')
-      candidates.push(stripped + '/usr/bin')
+      candidates.push(`${stripped}/usr/bin`)
     }
   }
 
   candidates.push('C:/Program Files/Git/usr/bin')
 
   for (const c of candidates) {
-    const exists = await Promise.resolve().then(() => $.fs.stat(`${c}/sh.exe`)).then(() => true, () => false)
-    if (exists) {
+    const hasSh = await Promise.resolve().then(() => $.fs.stat(`${c}/sh.exe`)).then(() => true, () => false)
+    if (hasSh) {
       return c
     }
   }
@@ -5025,7 +5025,7 @@ async function finishWelcome($: EngineInterface) {
   if (state.isWelcomed) return
   state.isWelcomed = true
   // Where pictures can't show yet, the tour waits for a session where they do.
-  if (state.canImage) await $.store.set('toured', true)
+  await $.store.set(state.canImage ? 'toured' : 'tourHeld', true)
   await startBackground($)
 }
 
@@ -5271,9 +5271,10 @@ export async function Tour($: EngineInterface, e: Parameters<EngineInterface['ui
   const media = mediaOf(s)
   if (state.isTourDone) return <Text dimColor>✓ Tour finished. /show-your-work tour shows it again.</Text>
   // Pictures can't show here: the notice says how to turn them on, and the
-  // tour runs again in the first session where they show.
+  // tour waits for the first session where they show. 'tourHeld' marks that
+  // wait; a stored 'toured' is never set back to false (#32).
   if (!state.canImage) {
-    if (!isTourHeld) { isTourHeld = true; void $.store.set('toured', false).catch(() => undefined) }
+    if (!isTourHeld) { isTourHeld = true; void $.store.set('tourHeld', true).catch(() => undefined) }
     const notice = splash ? await Viewer($, e, atStep(splash, state.tourSite), state.tourSite, false, { columns: viewport?.columns ?? 100, rows: Math.max(24, viewport?.rows ?? 40) }) : null
     return notice ?? <Text dimColor>Loading…</Text>
   }
@@ -5563,6 +5564,9 @@ export const register: Register = on => {
       // An update keeps what it already ran: its updates and usage counts start
       // now, and only a fresh install waits for the welcome.
       const isUpdate = (await Promise.all(['welcomed', 'installId', 'updateCheckedAt'].map(key => $.store.get(key)))).some(value => value !== undefined && value !== null)
+      // A tour held for a session that draws doesn't open again in one that
+      // can't, such as the desktop app (#32).
+      if (!state.isWelcomed && !state.canImage && await $.store.get('tourHeld')) state.isWelcomed = true
       if (!state.isWelcomed && isUpdate) await startBackground($)
       if (state.isWelcomed) await startBackground($)
       else await openWelcome($)

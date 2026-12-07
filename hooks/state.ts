@@ -122,7 +122,7 @@ export const fileUrl = (raw: string) => {
   // path's backslashes become slashes first.
   const path = /^[A-Za-z]:\\/.test(raw) ? raw.replace(/\\/g, '/') : raw
   const drive = /^[A-Za-z]:(?=\/)/.exec(path)?.[0] ?? ''
-  return `file://${drive ? '/' + drive : ''}${path.slice(drive.length).split('/').map(encodeURIComponent).join('/')}`
+  return `file://${drive ? `/${drive}` : ''}${path.slice(drive.length).split('/').map(encodeURIComponent).join('/')}`
 }
 
 // Windows: the Unix tools this plugin runs live in Git for Windows' usr/bin,
@@ -135,7 +135,7 @@ export function winArgv(argv: string[], gitBin: string): string[] {
   }
   const result = [`${gitBin}/${argv[0]}.exe`, ...argv.slice(1)]
   if (argv[0] === 'sh' && (argv[1] === '-c' || argv[1] === '-lc') && typeof argv[2] === 'string') {
-    result[2] = 'PATH="/usr/bin:$PATH"; ' + argv[2]
+    result[2] = `PATH="/usr/bin:$PATH"; ${argv[2]}`
   }
   return result
 }
@@ -152,7 +152,7 @@ export async function findGitBin($: EngineInterface): Promise<string> {
   if (gitBashPath) {
     const normalized = gitBashPath.replace(/\\/g, '/')
     const stripped = normalized.replace(/\/(usr\/)?bin\/(ba)?sh\.exe$/i, '')
-    candidates.push(stripped + '/usr/bin')
+    candidates.push(`${stripped}/usr/bin`)
   }
 
   const whereResult = await Promise.resolve().then(() => $.process.run(['where', 'git'])).catch(() => ({ stdout: '' }))
@@ -163,15 +163,15 @@ export async function findGitBin($: EngineInterface): Promise<string> {
     const normalized = trimmed.replace(/\\/g, '/')
     if (/\/(cmd|bin|mingw64\/bin)\/git\.exe$/i.test(normalized)) {
       const stripped = normalized.replace(/\/(cmd|bin|mingw64\/bin)\/git\.exe$/i, '')
-      candidates.push(stripped + '/usr/bin')
+      candidates.push(`${stripped}/usr/bin`)
     }
   }
 
   candidates.push('C:/Program Files/Git/usr/bin')
 
   for (const c of candidates) {
-    const exists = await Promise.resolve().then(() => $.fs.stat(`${c}/sh.exe`)).then(() => true, () => false)
-    if (exists) {
+    const hasSh = await Promise.resolve().then(() => $.fs.stat(`${c}/sh.exe`)).then(() => true, () => false)
+    if (hasSh) {
       return c
     }
   }

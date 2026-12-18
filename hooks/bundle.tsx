@@ -2224,30 +2224,58 @@ export const FORCE = 'CLAUDE_CODE_FORCE_TERMINAL_IMAGES'
 // Reads the pane's output. Each kitty graphics command not already wrapped is
 // wrapped for pass-through (q=2: the terminal's replies would come back as
 // typed keys) and written into the pane once its output has been quiet for
-// 30 ms, so it never lands inside one of Claude Code's own sequences.
+// 30 ms, so it rarely lands inside one of Claude Code's own sequences. Claude
+// Code can still write while it does (no tty write is atomic on macOS, not even
+// 4 KB): a big picture goes in 4096-byte chunks, so a collision prints at most
+// one chunk as text (the picture is still lost).
 export const FORWARD_PL = String.raw`use strict; use IO::Select;
 open(my $tty, '>', $ARGV[0]) or exit 1;
 binmode STDIN; binmode $tty;
 my $sel = IO::Select->new(\*STDIN);
-my ($buf, $out) = ('', '');
+my ($buf, @out) = ('');
+sub wrap { "\ePtmux;\e\e_G$_[0]" . (defined $_[1] ? ";$_[1]" : '') . "\e\e\\\e\\" }
 while (1) {
-  if ($sel->can_read(length($out) ? 0.03 : undef)) {
+  if ($sel->can_read(@out ? 0.03 : undef)) {
     my $n = sysread(STDIN, my $chunk, 1 << 16);
     last unless $n;
     $buf .= $chunk;
     while ((my $i = index($buf, "\e_G")) >= 0) {
       my $j = index($buf, "\e\\", $i + 3);
-      if ($j < 0) { $buf = substr($buf, $i); last }
+      # Keep the byte before it: if this is our own wrapped copy ("\ePtmux;\e\e_G"),
+      # its doubled ESC must still be there when the rest arrives, or it is wrapped
+      # again, and every copy loops back through the pane.
+      if ($j < 0) { $buf = substr($buf, $i > 0 ? $i - 1 : 0); last }
       my $cmd = substr($buf, $i + 3, $j - $i - 3);
       my $wrapped = $i > 0 && substr($buf, $i - 1, 1) eq "\e";
       $buf = substr($buf, $j + 2);
       next if $wrapped;
       my ($keys, $data) = split /;/, $cmd, 2;
-      $keys = join ',', (grep { !/^q=/ } split /,/, $keys), 'q=2';
-      $out .= "\ePtmux;\e\e_G$keys" . (defined $data ? ";$data" : '') . "\e\e\\\e\\";
+      my @keys = grep { !/^q=/ } split /,/, $keys;
+      # A big picture goes as 4096-byte chunks (m=1 … m=0), each in a write of
+      # its own. Claude Code's output landing inside a write ends the pass-through
+      # at its ESC \ and prints the rest as text; most land between writes, and
+      # one that doesn't prints at most one chunk, not the whole picture.
+      if (defined $data && length($data) > 4096 && !grep { /^m=/ } @keys) {
+        my @parts = unpack '(a4096)*', $data;
+        for my $n (0 .. $#parts) {
+          my $m = $n < $#parts ? 1 : 0;
+          push @out, wrap($n ? "m=$m,q=2" : join(',', @keys, 'q=2', "m=$m"), $parts[$n]);
+        }
+      } else { push @out, wrap(join(',', @keys, 'q=2'), $data) }
     }
-    $buf = substr($buf, -2) if index($buf, "\e_G") < 0 && length($buf) > 2;
-  } elsif (length $out) { syswrite($tty, $out); $out = '' }
+    # 3 bytes, not 2, for the same reason: a read can end in our copy's "\e\e_".
+    $buf = substr($buf, -3) if index($buf, "\e_G") < 0 && length($buf) > 3;
+  } elsif (@out) {
+    for my $w (@out) {
+      my $done = 0;
+      while ($done < length $w) {
+        my $n = syswrite($tty, $w, length($w) - $done, $done);
+        last unless defined $n;
+        $done += $n;
+      }
+    }
+    @out = ();
+  }
 }
 `
 

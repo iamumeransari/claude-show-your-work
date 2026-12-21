@@ -1291,8 +1291,9 @@ export function urlAt(shown: Shown, seconds: number): string | undefined {
 // Shown while pictures are drawn as cells: why, and the way back to full quality.
 // Resumes this chat outside the background service, so pictures draw again.
 // A session still running in the background can't be resumed: it's stopped first.
+// `claude stop` only knows the short id (the first 8 characters), not the full one.
 export const resumeCommand = (id: string) =>
-  id ? `claude stop ${id}; CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume ${id}` : 'CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume'
+  id ? `claude stop ${id.slice(0, 8)}; CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume ${id}` : 'CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume'
 
 // Why pictures can't draw here: tmux, a terminal that can't draw Claude
 // Code's pictures, or a background session.

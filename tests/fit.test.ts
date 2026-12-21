@@ -148,7 +148,7 @@ test('open page follows the latest check with a url', () => {
 })
 
 test('the resume command names this session', () => {
-  expect(resumeCommand('abc-123')).toBe('claude stop abc-123; CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume abc-123')
+  expect(resumeCommand('f80a3797-d81f-4e50-9155-3612b68dabba')).toBe('claude stop f80a3797; CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume f80a3797-d81f-4e50-9155-3612b68dabba')
   expect(resumeCommand('')).toBe('CLAUDE_CODE_DISABLE_AGENT_VIEW=1 claude --resume')
 })
 

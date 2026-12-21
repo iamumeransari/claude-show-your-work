@@ -5,7 +5,7 @@ import { isInstalledCopy } from '../hooks/telemetry'
 import { isAtLeast } from '../hooks/setup'
 import { STOPS } from '../hooks/tour'
 import { settings, state } from '../hooks/state'
-import { isKept, rawSizeOf, readsAnyFile, anchors, mapTime, align, matchOf, expand, frameFile, pairHeightOf, sameMoment, sampleRate, aheadOf, strideFor, spreadMatch, leadFrom, shiftTimes, keyOf, looseName, pngDims } from '../hooks/media'
+import { isKept, rawSizeOf, readsAnyFile, usesRaw, anchors, mapTime, align, matchOf, expand, frameFile, pairHeightOf, sameMoment, sampleRate, aheadOf, strideFor, spreadMatch, leadFrom, shiftTimes, keyOf, looseName, pngDims } from '../hooks/media'
 import { parseShown, timesThatMean, versionsOf, noteOf, handleOf } from '../hooks/history'
 import { liveChange, inClipOrder, barChunks, changeAt, qaTotals, checkDiff, resultWords, resumeCommand, isScratch, toolLine, urlAt, playWord, openFailure, causeOf, profileOf, withoutPicturesLine, copyWidthFor, bestCopy, anyTerminalReads, terminalOf, pngSource } from '../hooks/player'
 
@@ -610,6 +610,22 @@ test('tmux inside Ghostty or kitty reads files as they do', () => {
     expect(readsAnyFile()).toBe(true)
     Object.assign(state, { terminalName: 'tmux', outerTerminal: 'rex' })
     expect(readsAnyFile()).toBe(true)
+  } finally {
+    Object.assign(state, saved)
+  }
+})
+
+test('Rex gets video frames as PNG files, Ghostty and kitty as raw ones (#35)', () => {
+  const saved = { terminalName: state.terminalName, outerTerminal: state.outerTerminal, sendBytes: state.sendBytes }
+  try {
+    Object.assign(state, { sendBytes: false, terminalName: 'rex', outerTerminal: '' })
+    expect(usesRaw()).toBe(false)
+    Object.assign(state, { terminalName: 'tmux', outerTerminal: 'rex' })
+    expect(usesRaw()).toBe(false)
+    Object.assign(state, { terminalName: 'ghostty', outerTerminal: '' })
+    expect(usesRaw()).toBe(true)
+    Object.assign(state, { terminalName: 'tmux', outerTerminal: 'kitty' })
+    expect(usesRaw()).toBe(true)
   } finally {
     Object.assign(state, saved)
   }

@@ -397,7 +397,8 @@ export async function locate($: EngineInterface, raw: string): Promise<string> {
 // real time and playback froze; raw cut at 0.9x with a fifth of the CPU.
 // PNG only where raw can't go: pictures sent as bytes (ssh: 4.7 MB a frame
 // through the connection) or a terminal that reads small files only (Orca).
-export const usesRaw = () => !state.sendBytes && readsAnyFile()
+// Rex reads any PNG file but no raw one (EBADF: must be f=100, #35).
+export const usesRaw = () => !state.sendBytes && (READS_RAW.has(state.terminalName) || READS_RAW.has(state.outerTerminal))
 // Each raw folder's frame size, for the terminal (a raw file has no header).
 const rawSizes = new Map<string, { width: number; height: number }>()
 export function frameFile(frames: Frames, i: number) {
@@ -923,6 +924,7 @@ export function isGone($: EngineInterface, file: string) {
 // Elsewhere a still is drawn from a temp-folder copy under 2 MB (pngSource),
 // and a folder with a frame over it is decoded in 256 colours from there on.
 const READS_ANY_FILE = new Set(['ghostty', 'kitty', 'rex'])
+const READS_RAW = new Set(['ghostty', 'kitty'])
 export const readsAnyFile = () => READS_ANY_FILE.has(state.terminalName) || READS_ANY_FILE.has(state.outerTerminal)
 export const BYTES_MAX = 2_000_000
 // Over ssh every frame crosses as bytes: 256 colours, no dithering, halve

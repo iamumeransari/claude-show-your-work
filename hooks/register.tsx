@@ -1,7 +1,7 @@
 // The entry module: the tools and commands, and the hooks that tie the
 // modules together.
 import { atom, read } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { Check, KeyChange, Overlay, Shown, Summary } from '../types'
 
@@ -13,12 +13,14 @@ import { flush, track } from './telemetry'
 import { setUp } from './setup'
 import { haltAllSound, soundUsable } from './sound'
 import { isDocument, prepareDocument } from './document'
+import { placesOf, screenOnly, screensOf, splitTall } from './tall'
+import type { Screen } from './tall'
 import { forwardPictures, stopForwarding } from './tmux'
 import { CLEAN_SH, exists, expand, findPasted, identityOf, isAudio, isPage, keyOf, locate, NO_FFMPEG, noticeOf, prepare, preparePair, renderPage, REASONS, shiftTimes, trimFrames, VIDEO } from './media'
 import type { Notice } from './media'
 import { handleOf, MARK, noteOf, preparedOf, remember, shownById, shownOf, storeOf, storeVersion, textOf, timesThatMean, versionsOf } from './history'
 import { hadVersionBefore06, PLUGIN } from './updater'
-import { atStep, cantDraw, causeOf, draw, mayBeDropped, noteDrawn, NO_PLACEHOLDERS, NoticeBox, player, removePicturesLine, sideOf, UNRECOGNISED, stop, terminalOf, toolLine, versions, Viewer } from './player'
+import { atPlace, cantDraw, causeOf, draw, mayBeDropped, noteDrawn, NO_PLACEHOLDERS, NoticeBox, player, removePicturesLine, sideOf, UNRECOGNISED, stop, terminalOf, toolLine, versions, Viewer } from './player'
 import type { Ui } from './player'
 import { ensureSettings, goToStop, loadSettings, Opening, openSettings, openUpdate, openWelcome, Settings, startBackground, startTour, Tour, TOUR_TEXT, UPDATE, UpdatePane, WELCOME_TEXT } from './onboarding'
 
@@ -86,9 +88,32 @@ const TOOL_INPUT = {
 }
 
 // A picture needs no timed checks, play button or custom list heading.
-const IMAGE_INPUT = {
+const PICTURE_INPUT = {
   ...TOOL_INPUT,
   properties: Object.fromEntries(Object.entries(TOOL_INPUT.properties).filter(([k]) => !['checks', 'compare_checks', 'changes_title'].includes(k))),
+}
+
+const IMAGE_INPUT = {
+  ...PICTURE_INPUT,
+  properties: {
+    ...PICTURE_INPUT.properties,
+    screens: {
+      type: 'array',
+      description: 'Several screenshots in one window, stepped through, used in place of path: { path, title?, compare? }',
+      items: { type: 'object', properties: { path: { type: 'string' }, title: { type: 'string' }, compare: { type: 'string' } }, required: ['path'] },
+    },
+  },
+  required: [],
+}
+
+// One more screen of a window, kept and cut like the first.
+async function prepareScreen($: EngineInterface, screen: Screen, label: string | undefined): Promise<Shown> {
+  const path = await locate($, screen.path)
+  if (!MEDIA.test(path) || VIDEO.test(path)) throw new Error(`not an image: ${path}`)
+  const kept = await storeVersion($, path, screen.title ?? '', screen.title, undefined).catch(() => ({ real: path, copy: path }))
+  const shown: Shown = { ...(await prepare($, kept.copy, screen.title ?? path.split('/').pop())), origin: kept.real }
+  if (screen.compare) shown.compare = { ...(await prepare($, await locate($, screen.compare), label ?? 'Original')), label }
+  return screenOnly(await splitTall($, shown))
 }
 
 export const register: Register = on => {
@@ -193,7 +218,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'show_document',
       description: `Shows a local document inline in the terminal, as pages the person can turn through. Accepts PDF, Markdown (.md or .markdown) and Mermaid (.mmd or .mermaid); Mermaid fenced blocks in Markdown become diagrams. Use it when the user asks to see or read a report, a PDF, a Markdown document or a diagram you wrote. The person sees the pages; you do not. Pass path and an optional title. There is no playback: Previous/Next turn pages. PDF needs poppler (pdftoppm, pdfinfo); Markdown and Mermaid also need Chrome or Chromium, with Mermaid shipped offline. ${SCRATCH_NOTE}`,
-      inputSchema: IMAGE_INPUT,
+      inputSchema: PICTURE_INPUT,
       isDeferred: false,
     })
     // Only with a browser to render pages: without one, Claude screenshots
@@ -201,7 +226,7 @@ export const register: Register = on => {
     if (state.chrome) await $.tool.register({
       name: 'show_html',
       description: 'Shows a local HTML file as a static preview inline in the terminal, using Chrome or Chromium. Accepts .html and .htm files. The preview is a fixed 1280 by 800 viewport, not an interactive page: scrolling, forms and sound work only after the person chooses Open page in their browser. Use it for HTML reports, page designs and small artifacts you have made. Pass path and an optional title; changes, summary and previous work as for show_image. No URL navigation. The file may execute scripts while Chrome renders it; use only pages you intend to render. The person sees the preview; you do not.',
-      inputSchema: IMAGE_INPUT,
+      inputSchema: PICTURE_INPUT,
       isDeferred: false,
     })
     await $.tool.register({
@@ -214,7 +239,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'show_image',
       description:
-        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
+        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nFor a page longer than the screen, or a flow over several, capture one viewport at a time and pass the files together as \`screens\`, not one full-page screenshot.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
       inputSchema: IMAGE_INPUT,
       isDeferred: false,
     })
@@ -277,7 +302,7 @@ export const register: Register = on => {
     }
     if (!arg) return { text: 'Usage: /img <path>' }
     try {
-      const shown = await prepare($, arg)
+      const shown = await splitTall($, await prepare($, arg))
       // Drawn in the chat, in this command's own row, by the CommandOutput hook.
       const id = keyOf(`${arg}|${await $.clock.now()}`).slice(0, 10)
       shownById.set(id, shown)
@@ -357,8 +382,15 @@ export const register: Register = on => {
   on('tool.call', { tool: /^mcp__show-your-work__show_(image|video|html|audio|document)$/ }, async ($, e) => {
     const input = { ...e } as unknown as {
       path?: string; title?: string; change?: string; pr?: string; changes?: KeyChange[]; summary?: Summary[]; url?: string; checks?: Check[]
-      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; previous?: string; changes_title?: string
+      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string
     }
+    const screens = screensOf(input.screens)
+    if (!input.path && screens[0]) {
+      input.path = screens[0].path
+      input.compare ??= screens[0].compare
+    }
+    const more = screens.filter(s => s.path !== input.path)
+    const firstTitle = screens.find(s => s.path === input.path)?.title
     if (!input.path) return { deny: 'A path is needed.' }
     await setUp($)
     // The history's copy of a file that then can't be shown goes again.
@@ -431,7 +463,18 @@ export const register: Register = on => {
       }
       if (!shown.frames && kept.copy !== kept.real)
         remember(kept.copy, { kind: shown.kind, path: shown.path, source: shown.source, width: shown.width, height: shown.height, title: 'Original', generation: shown.generation })
-      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`
+      Object.assign(shown, await splitTall($, shown))
+      if (more.length) {
+        if (shown.kind !== 'image') throw new Error(`not an image: ${input.path}`)
+        const titled = (s: Shown, name = s.title): Shown => ({ ...s, title: input.title ? `${input.title} · ${name}` : name })
+        shown.screens = [
+          titled(screenOnly(shown), firstTitle ?? input.path.split('/').pop()),
+          ...(await Promise.all(more.map(s => prepareScreen($, s, input.compare_label)))).map(s => titled(s)),
+        ]
+      }
+      const places = placesOf(shown).length
+      const inParts = places > (shown.screens?.length ?? 1) ? `, in ${places} parts` : ''
+      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.screens ? `${shown.screens.length} screens` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`}${inParts}`
       const checks = [...(shown.checks ?? []), ...(shown.compare?.checks ?? [])]
       track(shown.frames ? 'video_shown' : 'image_shown', {
         format: (input.path.match(/\.([a-z0-9]+)$/i)?.[1] ?? 'none').toLowerCase().slice(0, 5),
@@ -517,7 +560,7 @@ export const register: Register = on => {
       await ensureSettings($)
       const shown = await shownOf($, props.output)
       if (!shown) return next(e)
-      view = atStep(shown, e.requestId)
+      view = atPlace(shown, e.requestId)
       tree = await Viewer($, e, view, e.requestId, false, e.viewport)
       drawn.set(e.requestId, { key, tree, view })
       if (kept?.view === undefined) noteDrawn(e.requestId, view.width, view.height)
@@ -540,7 +583,7 @@ export const register: Register = on => {
     const shown = await read($, current)
     if (!shown) return <Text dimColor>Nothing to show yet. Run /img path/to/file</Text>
 
-    return Viewer($, e, atStep(shown, PANE), PANE, true, paneSize(e.viewport, e.props as PaneProps))
+    return Viewer($, e, atPlace(shown, PANE), PANE, true, paneSize(e.viewport, e.props as PaneProps))
   })
 
   on('command.run', { command: 'show-your-work' }, async ($, invoked) => {
@@ -598,7 +641,7 @@ export const register: Register = on => {
       }
       const one = player(e.requestId)
       if (row.onScreen === null && one.timer) stop($, e.requestId)
-      return Viewer($, e, atStep(shown, e.requestId), e.requestId, false, e.viewport)
+      return Viewer($, e, atPlace(shown, e.requestId), e.requestId, false, e.viewport)
     }
     if (row.command !== PLUGIN) return next(e)
     if (/^tour$/i.test(row.args?.trim() ?? '') || (row.text ?? '').includes(TOUR_TEXT)) {

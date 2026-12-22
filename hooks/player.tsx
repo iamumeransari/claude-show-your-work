@@ -5,12 +5,15 @@ import type { EngineInterface, Timer } from 'claude-code'
 import type { Check, KeyChange, Shown, Summary } from '../types'
 
 import { runTool, settings, state } from './state'
-import { clock, drawBox, layoutOf, oneLine, pagesOf, pixelsFor, PX_MAX, remeasure, SIDE, SIDEBAR, sizeFor, sizeStep, tabLabel, targetBox, wrapWords } from './layout'
+import { clock, drawBox, fit, layoutOf, oneLine, pagesOf, pixelsFor, PX_MAX, remeasure, SIDE, SIDEBAR, sizeFor, sizeStep, tabLabel, targetBox, wrapWords } from './layout'
 import { debug, event, isWiderThanBox, problem } from './diagnostics'
 import { act, track } from './telemetry'
 import { compareFrame, frameFile, frameReady, htmlOpenArgv, rawSizeOf, SKIP_SECONDS, identityOf, isFrameCut, isGone, isRunCut, keyOf, MAX_STILL, PAIR_GAP, pairReady, pngSize, prepareVideo, readsAnyFile, BYTES_MAX, recutFrame, rescaleVideo, toOriginal, toUpdated } from './media'
 import { prepared, preparedOf } from './history'
 import { docPage, documentView } from './document'
+import { atScreen, cutParts, MARKS, partOf, placesOf, screensOf, STRIP, TALL_ROOM, tallOf } from './tall'
+import type { Tall } from './tall'
+import { partAtRow } from './parts'
 import { tourHeard } from './tour'
 import { FORCE } from './tmux'
 import { haltAllSound, haltSound, measureLatency, prepareSound, probeSound, SOUND_HOLD_MAX_MS, SOUND_RESTARTS, SOUND_TAIL_S, SOUND_WAIT_MS, soundLeft, soundNow, soundTrack, soundUsable, startSound } from './sound'
@@ -25,6 +28,8 @@ type Player = {
   isSplit?: boolean
   // which earlier version the compared side is, when there are several
   step?: number
+  // which screen or part is up, of several (placesOf)
+  place?: number
   // the sidebar lists the versions instead of what changed
   isHistory?: boolean
   // scrolled out of view since it was last drawn
@@ -840,22 +845,15 @@ function Picture(ui: Ui, $: EngineInterface, site: string, shown: Shown, media: 
   return <Box width={frame.columns} height={frame.rows} justifyContent="center" alignItems="center">{image}</Box>
 }
 
-// A document's pages: back and forward, with the count between them, on
-// the left of the row under the page, where a video's skips sit. Nothing
-// plays and nothing sounds; a page is a picture the reader turns to.
-function PageButtons(ui: Ui, $: EngineInterface, site: string, media: Shown) {
+// A document's pages, a tall page's parts or several screens: back and
+// forward, with the count between them, on the left of the row under the
+// picture, where a video's skips sit. Nothing plays and nothing sounds.
+function PageButtons(ui: Ui, at: number, count: number, name: string, go: (to: number) => void) {
   const { Text, Button } = ui
-  const one = player(site)
-  const pages = media.pages!
-  const at = Math.min(one.frame, pages.count - 1)
-  const go = (to: number) => {
-    one.frame = Math.max(0, Math.min(to, pages.count - 1))
-    redraw($, site)
-  }
   return [
-    pages.count > 1 && <Button key="prev" plain dimColor={at === 0} label="‹ Prev" onPress={() => { act('page_prev'); go(at - 1) }} />,
-    <Text key="page-count" dimColor>{`Page ${at + 1} of ${pages.count}`}</Text>,
-    pages.count > 1 && <Button key="next" plain dimColor={at >= pages.count - 1} label="Next ›" onPress={() => { act('page_next'); go(at + 1) }} />,
+    count > 1 && <Button key="prev" plain dimColor={at === 0} label="‹ Prev" onPress={() => { act('page_prev'); go(Math.max(0, at - 1)) }} />,
+    <Text key="page-count" dimColor>{`${name}${at + 1} of ${count}`}</Text>,
+    count > 1 && <Button key="next" plain dimColor={at >= count - 1} label="Next ›" onPress={() => { act('page_next'); go(Math.min(count - 1, at + 1)) }} />,
   ]
 }
 
@@ -918,6 +916,39 @@ export function atStep(shown: Shown, site: string): Shown {
   return picked ? { ...shown, compare: picked } : shown
 }
 
+// What the window holds at its place: one screen of several, and of a tall
+// page one part on both sides, each an ordinary picture to all that follows.
+const placeAt = (shown: Shown, site: string) => Math.min(player(site).place ?? 0, placesOf(shown).length - 1)
+export function atPlace(raw: Shown, site: string): Shown {
+  const { screen, part } = placesOf(raw)[placeAt(raw, site)]!
+  const shown = atStep(atScreen(raw, screen), site)
+  const { split, compare } = shown
+  if (!split) return shown
+  return { ...partOf(shown, split, part), ...(compare ? { compare: partOf(compare, split, part) } : {}) }
+}
+function goToPlace($: EngineInterface, site: string, to: number) {
+  act('page')
+  player(site).place = Math.max(0, to)
+  redraw($, site)
+}
+
+// Beside the overview: each part's number where it starts, and a bar along
+// the part on screen.
+function Marks(ui: Ui, $: EngineInterface, site: string, shown: Shown, tall: Tall, rows: number) {
+  const { Box, Text, Button } = ui
+  const at = placeAt(shown, site)
+  const { screen, part } = placesOf(shown)[at]!
+  const first = placesOf(shown).findIndex(p => p.screen === screen)
+  const parts = Array.from({ length: rows }, (_, row) => partAtRow(tall.cuts, tall.cuts.at(-1)!.bottom, rows, row))
+  return (
+    <Box flexDirection="column" width={MARKS}>
+      {parts.map((p, row) => p !== parts[row - 1]
+        ? <Button key={`part-${p}`} plain dimColor={p !== part} label={`${p === part ? '▌' : ' '}${p + 1}`} onPress={() => goToPlace($, site, first + p)} />
+        : <Text key={`row-${row}`} color="suggestion">{p === part ? '▌' : ' '}</Text>)}
+    </Box>
+  )
+}
+
 // Puts an earlier version on the original side, read the first time it is
 // picked; the newest entry is the updated side itself.
 function pickVersion($: EngineInterface, site: string, shown: Shown, to: number) {
@@ -926,7 +957,8 @@ function pickVersion($: EngineInterface, site: string, shown: Shown, to: number)
   if (one.isSplit) split($, site, shown, false)
   const picked = history[to]
   if (!picked) return flip($, site, shown, false)
-  void preparedOf($, picked.path).then(version => {
+  void preparedOf($, picked.path).then(async version => {
+    if (shown.split) await cutParts($, version, shown.split)
     forgetPicture(site)
     one.step = to
     if (!one.isCompare) flip($, site, { ...shown, compare: version }, true)
@@ -1577,7 +1609,7 @@ export async function Viewer(
   viewport: { columns: number; rows: number } | undefined,
 ) {
   const ui = $.ui.resolve(e) as Ui
-  const { Box, Text, Button, Link } = ui
+  const { Box, Text, Button, Link, Image } = ui
   const one = player(site)
   const baseMedia = sideOf(shown, site)
   const docPages = baseMedia.pages
@@ -1597,18 +1629,23 @@ export async function Viewer(
   const source = media.origin ?? media.source ?? media.path
   const columns = viewport?.columns ?? 100
   const hasReport = !!(shown.change || shown.changes?.length || shown.summary?.length || shown.checks?.length || (one.isHistory && shown.history))
-  const layout = layoutOf({ columns, rows: viewport?.rows ?? 40, isPane, hasReport })
+  const tall = shown.split && tallOf(media, shown.split)
+  const beside = tall ? TALL_ROOM : 0
+  const layout = layoutOf({ columns: columns - beside, rows: viewport?.rows ?? 40, isPane, hasReport })
+  // Every part keeps one scale, the tallest's, so stepping never moves the frame.
+  const tallest = tall ? Math.max(...tall.parts.map(p => p.height)) : 0
   const isWide = layout.isWide
   const other = shown.compare ? (media === shown ? shown.compare : shown) : null
   // Each side is drawn from the copy that fits its box (see fitCopy).
   // iTerm2 scales a picture into its box itself, so it never needs a copy
   // fitted to the box (which also shrank the box after the first draw).
-  if (state.cell && state.terminalName !== 'iterm2') for (const side of [media, other]) if (side && side.kind !== 'document') fitCopy($, site, side, pixelsFor(targetBox(side.width, side.height, layout, state.cell), state.cell, side.width / side.height))
+  if (state.cell && state.terminalName !== 'iterm2') for (const side of [media, other]) if (side && side.kind !== 'document') fitCopy($, site, side, pixelsFor(targetBox(side.width, tallest || side.height, layout, state.cell), state.cell, side.width / (tallest || side.height)))
   // This side's own box, and the frame it sits in: Original and Updated
   // share the larger of their two boxes, so switching never moves the layout
   // and each side draws whole at its own size, centred.
-  const own = drawBox(media.width, media.height, layout, state.cell)
-  const theirs = other ? drawBox(other.width, other.height, layout, state.cell) : own
+  const frame = tall && drawBox(media.width, (tallest * media.width) / shown.split!.wide, layout, state.cell)
+  const own = frame ? { columns: frame.columns, rows: Math.max(1, Math.round((frame.rows * media.height * shown.split!.wide) / media.width / tallest)) } : drawBox(media.width, media.height, layout, state.cell)
+  const theirs = frame ?? (other ? drawBox(other.width, other.height, layout, state.cell) : own)
   const box = { columns: Math.max(own.columns, theirs.columns), rows: Math.max(own.rows, theirs.rows) }
   noteLayout(site, { columns, rows: viewport?.rows, room: `${layout.maxCols}x${layout.maxRows}`, isWide, picture: `${media.width}x${media.height}`, box: `${own.columns}x${own.rows}`, frame: `${box.columns}x${box.rows}` })
   if (state.cell && !settings.standard_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
@@ -1626,10 +1663,11 @@ export async function Viewer(
   // Copy path is dropped only when the row under the picture has no room for
   // it. The row is as wide as the controls, not the picture: a tall, thin
   // picture still has a full row of buttons under it.
-  const actionsRow = Math.max(box.columns, Math.min(Math.max(CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8))
+  const stageColumns = box.columns + beside
+  const actionsRow = Math.max(stageColumns, Math.min(Math.max(CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8))
   const isNarrow = actionsRow < (frames ? 50 : 38)
   // Under the player the report takes at least a readable width, even beside a tall, thin picture.
-  const below = hasReport && !isWide ? Math.max(box.columns, Math.min(layout.inner, 72)) : box.columns
+  const below = hasReport && !isWide ? Math.max(stageColumns, Math.min(layout.inner, 72)) : stageColumns
   const checks = media.checks ?? []
   const passed = checks.filter(c => c.ok).length
   const prNumber = shown.pr?.match(/\/pull\/(\d+)/)?.[1]
@@ -1657,6 +1695,10 @@ export async function Viewer(
   // Meanwhile the frame last on screen, or the copy's poster, is drawn. A copy
   // made for a resized window has no poster: only the chunk at the playhead
   // is cut for it.
+  if (tall && (await isGone($, media.source!)) && !(await isGone($, media.whole!.path))) {
+    void $.clock.sleep(0).then(() => cutParts($, media, shown.split!)).then(() => redraw($, site), () => undefined)
+    return <Box width={stageColumns} height={box.rows} justifyContent="center" alignItems="center"><Text dimColor>Loading…</Text></Box>
+  }
   let file = plainAt(media, one.frame)
   if (await isGone($, file)) {
     if (!media.source || media.source === file || (await isGone($, media.source))) {
@@ -1731,15 +1773,27 @@ export async function Viewer(
   // ...but never wider than the window has room for.
   // At least the controls' width, and the title bar's tabs with a little title.
   // A document's row holds the page buttons and the actions side by side.
-  const controlsMin = Math.min(Math.max(docPages ? DOC_CONTROLS_MIN : CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8)
-  const rowWidth = Math.max(box.columns, controlsMin)
+  const places = placesOf(shown).length
+  const pager = docPages
+    ? PageButtons(ui, Math.min(one.frame, docPages.count - 1), docPages.count, 'Page ', to => { one.frame = to; redraw($, site) })
+    : places > 1 && PageButtons(ui, placeAt(shown, site), places, '', to => goToPlace($, site, to))
+  const strip = tall && fit(tall.strip.width, tall.strip.height, STRIP, layout.maxRows, state.cell, false)
+  const picture = Picture(ui, $, site, shown, media, own, pic, box)
+  const controlsMin = Math.min(Math.max(pager ? DOC_CONTROLS_MIN : CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8)
+  const rowWidth = Math.max(stageColumns, controlsMin)
   const stage = (
     <Box flexDirection="column" width={rowWidth} alignItems="center">
-      {Picture(ui, $, site, shown, media, own, pic, box)}
+      {tall && strip && Image ? (
+        <Box flexDirection="row" gap={1}>
+          <Image key="overview" source={await pngSource($, tall.strip.path)} columns={strip.columns} rows={strip.rows} alt=" " />
+          {Marks(ui, $, site, shown, tall, strip.rows)}
+          {picture}
+        </Box>
+      ) : picture}
       {frames && Scrub(ui, $, site, media, rowWidth, shown)}
       <Box flexDirection="row" justifyContent="space-between" columnGap={2} flexWrap="wrap" width={rowWidth}>
         <Box flexDirection="row" columnGap={2}>
-          {docPages && PageButtons(ui, $, site, media)}
+          {pager}
           {/* Audio with no way to be heard (no ffplay, or the session's speakers
               are another room's) plays silently; that must be said, not silent. */}
           {frames && media.kind === 'audio' && !soundUsable() && <Text dimColor>♪ no sound in this session</Text>}
@@ -1756,7 +1810,7 @@ export async function Viewer(
   )
 
   return (
-    <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={(isWide ? Math.max(box.columns, controlsMin) + SIDE + 3 : Math.max(box.columns, controlsMin, below)) + 4}>
+    <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={(isWide ? rowWidth + SIDE + 3 : Math.max(rowWidth, below)) + 4}>
       {TitleBar(ui, $, site, shown, { checks })}
       {!hasReport && prLink && (
         <Box flexDirection="row" gap={2}>
@@ -1859,10 +1913,12 @@ async function SplitView(
 // The one line a show call's row reads: what it shows, and what with.
 export function toolLine(tool: string, input: unknown, isRunning: boolean): string {
   const i = (input ?? {}) as { path?: string; title?: string; compare?: string; compare_label?: string; checks?: unknown[] }
-  const what = i.title ?? i.path?.split('/').pop() ?? ''
+  const screens = screensOf((input as { screens?: unknown } | null)?.screens)
+  const what = i.title ?? (i.path ?? screens[0]?.path)?.split('/').pop() ?? ''
   const extra = [
     i.compare ? `vs ${i.compare_label ?? i.compare.split('/').pop()}` : '',
     i.checks?.length ? `${i.checks.length} checks` : '',
+    screens.length > 1 ? `${screens.length} screens` : '',
   ].filter(Boolean)
   const verb = tool.endsWith('video') ? (isRunning ? 'Cutting video' : 'Video') : tool.endsWith('html') ? (isRunning ? 'Rendering page' : 'Page') : tool.endsWith('audio') ? (isRunning ? 'Cutting audio' : 'Audio') : tool.endsWith('document') ? (isRunning ? 'Rasterizing document' : 'Document') : isRunning ? 'Loading image' : 'Image'
 

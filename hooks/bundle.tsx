@@ -2,7 +2,7 @@
 // run `node tools/bundle.mjs`; this file is what hooks.json loads.
 
 import type { EngineInterface, HookStream, ProcessSpawnChunk, ProcessSpawnResult, Register, Timer } from 'claude-code'
-import type { Check, Frames, KeyChange, Overlay, Shown, Summary } from '../types'
+import type { Check, Cut, Frames, KeyChange, Overlay, Part, Shown, Split, Summary } from '../types'
 import { atom, read, update } from 'claude-code'
 
 // ── layout.ts ─────────────────────────────────────────────────────────────
@@ -310,6 +310,113 @@ export async function flush($: EngineInterface) {
     isFlushing = false
   }
 }
+
+// ── parts.ts ──────────────────────────────────────────────────────────────
+export type Gap = { top: number; bottom: number; edges: number }
+
+const PHONE_WIDTHS = new Set([720, 750, 780, 786, 824, 828, 860, 1080, 1081, 1082, 1125, 1170, 1179, 1206, 1242, 1284, 1290, 1320])
+const MIN_GAP = 4
+const SAME = 2
+const EDGE = 12
+const OVERLAP = 0.06
+const STRETCH = 1.1
+
+// Widths of phone screenshots, in points and in pixels.
+const isPhone = (width: number) => width <= 500 || PHONE_WIDTHS.has(width)
+
+// The height of the screen a page this wide was taken on.
+export const screenHeight = (width: number) => Math.round(width * (isPhone(width) ? 2.17 : 0.625))
+
+// Runs of rows that are all alike, where a cut goes through no text. `edges`
+// counts colour changes along the run: a band crossing letters or a table has many.
+export function gapsOf(gray: Uint8Array, columns: number): Gap[] {
+  const rows = Math.floor(gray.length / columns)
+  const isSame = (y: number) => {
+    for (let x = 0; x < columns; x++) if (Math.abs(gray[y * columns + x]! - gray[(y - 1) * columns + x]!) > SAME) return false
+    return true
+  }
+  const edges = (y: number) => {
+    let n = 0
+    for (let x = 1; x < columns; x++) if (Math.abs(gray[y * columns + x]! - gray[y * columns + x - 1]!) > EDGE) n++
+    return n
+  }
+  const gaps: Gap[] = []
+  let top = 0
+  for (let y = 1; y <= rows; y++) {
+    if (y < rows && isSame(y)) continue
+    if (y - top >= MIN_GAP) gaps.push({ top, bottom: y, edges: edges(top) })
+    top = y
+  }
+  return gaps
+}
+
+function cleanCut(gaps: Gap[], from: number, to: number, ideal: number, screen: number): number | null {
+  let best: { y: number; cost: number } | null = null
+  for (const g of gaps) {
+    const margin = Math.min(12, Math.floor((g.bottom - g.top) / 2))
+    const low = Math.max(g.top + margin, from), high = Math.min(g.bottom - margin, to)
+    if (low > high) continue
+    const y = Math.max(low, Math.min(high, Math.round(ideal)))
+    const cost = Math.abs(y - ideal) / screen + Math.max(0, g.edges - 6) * 0.05 - Math.min(g.bottom - g.top, 40) * 0.01
+    if (!best || cost < best.cost) best = { y, cost }
+  }
+  return best?.y ?? null
+}
+
+// Where to cut a tall page, or nothing for a picture best seen whole. A page
+// with no clean band near a cut is cut anyway, its parts overlapping a little.
+export function planCuts(width: number, height: number, gaps: Gap[]): Cut[] {
+  const screen = screenHeight(width)
+  const isPage = height > width * 2.6
+  if (height <= width * (isPhone(width) ? 2.6 : 1.5)) return []
+  const cuts: Cut[] = []
+  for (let top = 0; top < height; ) {
+    const left = height - top
+    if (left <= screen * STRETCH) {
+      cuts.push({ top, bottom: height })
+      break
+    }
+    const ideal = top + left / Math.ceil(left / screen - (STRETCH - 1))
+    const clean = cleanCut(gaps, top + Math.round(screen * 0.6), top + Math.round(screen * STRETCH), ideal, screen)
+    if (clean === null && !isPage) return []
+    const bottom = clean ?? top + screen
+    cuts.push({ top, bottom })
+    top = clean ?? bottom - Math.round(screen * OVERLAP)
+  }
+  return cuts.length > 1 ? cuts : []
+}
+
+export const scaleCuts = (cuts: Cut[], from: number, to: number): Cut[] =>
+  from === to ? cuts : cuts.map(c => ({ top: Math.round((c.top * to) / from), bottom: Math.round((c.bottom * to) / from) }))
+
+export const partAtRow = (cuts: Cut[], height: number, rows: number, row: number): number => {
+  const y = ((row + 0.5) * height) / rows
+  return Math.max(0, cuts.findLastIndex(c => c.top <= y))
+}
+
+// Several screens, and the parts of each tall one, as one list to step through.
+export type Place = { screen: number; part: number }
+export const placesIn = (partCounts: number[]): Place[] =>
+  partCounts.flatMap((n, screen) => Array.from({ length: Math.max(1, n) }, (_, part) => ({ screen, part })))
+
+const blankFrom = (top: number): Gap => ({ top, bottom: Number.POSITIVE_INFINITY, edges: 0 })
+
+// Bands blank on both sides of a before and after, so one set of cuts serves both.
+export function sharedGaps(a: Gap[], b: Gap[], endOfA: number, endOfB: number): Gap[] {
+  const ours = [...a, blankFrom(endOfA)], other = [...b, blankFrom(endOfB)]
+  const both: Gap[] = []
+  for (const g of ours)
+    for (const their of other) {
+      const top = Math.max(g.top, their.top), bottom = Math.min(g.bottom, their.bottom)
+      if (bottom - top >= MIN_GAP) both.push({ top, bottom, edges: Math.max(g.edges, their.edges) })
+    }
+  return both
+}
+
+export const scaleGaps = (gaps: Gap[], from: number, to: number): Gap[] =>
+  from === to ? gaps : gaps.map(g => ({ ...g, top: Math.ceil((g.top * to) / from), bottom: Math.floor((g.bottom * to) / from) }))
+
+export const isTall = (width: number, height: number) => planCuts(width, height, [blankFrom(0)]).length > 0
 
 // ── media.ts ──────────────────────────────────────────────────────────────
 // Getting pictures and videos ready to draw: conversion, frames cut a chunk
@@ -1622,6 +1729,7 @@ export async function prepare($: EngineInterface, raw: string, title?: string, k
   // The terminal reads the file itself, so only a picture past what any
   // screen shows is shrunk.
   const dims = await pngSize($, png)
+  const whole = { path: png, ...dims }
   if (Math.max(dims.width, dims.height) > MAX_STILL) {
     state.generation += 1
     const small = `${state.TMP}/${png.split('/').pop()!.replace(/\.png$/i, '')}-${state.generation}-small.png`
@@ -1647,7 +1755,7 @@ export async function prepare($: EngineInterface, raw: string, title?: string, k
   }
   state.generation += 1
 
-  return { kind: 'image', path: png, source: real, ...(await pngSize($, png)), sourceWidth: dims.width, sourceHeight: dims.height, title: name, generation: state.generation }
+  return { kind: 'image', path: png, source: real, ...(await pngSize($, png)), sourceWidth: dims.width, sourceHeight: dims.height, title: name, generation: state.generation, ...(isTall(dims.width, dims.height) ? { whole } : {}) }
 }
 
 // ── document.ts ───────────────────────────────────────────────────────────
@@ -2179,6 +2287,133 @@ export function remember(path: string, made: Shown) {
   if (prepared.size > 200) prepared.delete(prepared.keys().next().value!)
 }
 
+// ── tall.ts ───────────────────────────────────────────────────────────────
+// A picture much taller than a screen, cut into screen-sized parts, and the
+// place in a window that holds several of them.
+
+
+
+// The overview beside a part, and the part numbers along it, in columns.
+export const STRIP = 16
+export const MARKS = 3
+export const TALL_ROOM = STRIP + MARKS + 2
+const STRIP_HEIGHT = 1800
+const GRAY_COLUMNS = 96
+const GRAY_MAX = 4_000_000
+
+const wholeOf = (side: Shown): Part => side.whole ?? { path: side.path, width: side.width, height: side.height }
+
+async function gapsIn($: EngineInterface, whole: Part): Promise<Gap[]> {
+  if (whole.height * GRAY_COLUMNS > GRAY_MAX) return []
+  state.generation += 1
+  const raw = `${state.TMP}/gray-${state.generation}-${keyOf(whole.path)}`
+  await runTool($, ['mkdir', '-p', state.TMP])
+  const made = await runTool($, [state.ffmpeg, '-v', 'error', '-y', '-i', whole.path, '-vf', `scale=${GRAY_COLUMNS}:ih:flags=area,format=gray`, '-frames:v', '1', '-f', 'rawvideo', raw])
+  if (made.exitCode !== 0) return []
+  const { base64 } = await $.fs.read(raw, { as: 'bytes' }) as unknown as { base64?: string }
+  void runTool($, ['rm', '-f', raw]).catch(() => undefined)
+  return gapsOf(Uint8Array.from(atob(base64 ?? ''), c => c.charCodeAt(0)), GRAY_COLUMNS)
+}
+
+// A side's parts and its overview, by where they are kept.
+export type Tall = { dir: string; cuts: Cut[]; parts: Part[]; strip: Part }
+export function tallOf(side: Shown, split: Split): Tall {
+  const whole = wholeOf(side)
+  const cuts = scaleCuts(split.cuts, split.width, whole.width)
+  const bottom = cuts.at(-1)!.bottom
+  const dir = `${state.TMP}/s-${keyOf(`${whole.path}|${split.wide}|${JSON.stringify(cuts)}`)}`
+  const height = Math.min(STRIP_HEIGHT, bottom)
+  return {
+    dir, cuts,
+    parts: cuts.map((c, i) => ({ path: `${dir}/${i + 1}.png`, width: split.wide, height: Math.round(((c.bottom - c.top) * split.wide) / whole.width) })),
+    strip: { path: `${dir}/strip.png`, width: Math.max(1, Math.round((whole.width * height) / bottom)), height },
+  }
+}
+
+// Cut in a folder of its own and moved into place whole, so a draw never
+// reads a part still being written.
+const cutting = new Map<string, Promise<void>>()
+export function cutParts($: EngineInterface, side: Shown, split: Split): Promise<void> {
+  const { dir, cuts, parts, strip } = tallOf(side, split)
+  const job = cutting.get(dir) ?? (async () => {
+    if (await exists($, strip.path)) return
+    state.generation += 1
+    const made = `${dir}-${state.generation}`
+    await runTool($, ['mkdir', '-p', made])
+    const inMade = (p: Part) => p.path.replace(dir, made)
+    const graph = [
+      `[0:v]pad=iw:max(ih\\,${cuts.at(-1)!.bottom}):0:0:color=${SIDEBAR.replace('#', '0x')},split=${parts.length + 1}[s]${parts.map((_, i) => `[a${i}]`).join('')}`,
+      ...cuts.map((c, i) => `[a${i}]crop=iw:${c.bottom - c.top}:0:${c.top},scale=${parts[i]!.width}:${parts[i]!.height}:flags=lanczos[p${i}]`),
+      `[s]scale=${strip.width}:${strip.height}:flags=area[strip]`,
+    ].join(';')
+    const outputs = [...parts.flatMap((p, i) => ['-map', `[p${i}]`, '-frames:v', '1', inMade(p)]), '-map', '[strip]', '-frames:v', '1', inMade(strip)]
+    const cut = await runTool($, [state.ffmpeg, '-v', 'error', '-y', '-i', wholeOf(side).path, '-filter_complex', graph, ...outputs])
+    if (cut.exitCode !== 0) throw new Error(`could not split ${side.title}: ${cut.stderr.trim().slice(0, 200)}`)
+    await runTool($, ['rm', '-rf', '--', dir])
+    await runTool($, ['mv', made, dir])
+  })().finally(() => cutting.delete(dir))
+  cutting.set(dir, job)
+  return job
+}
+
+// A tall page and its before side, cut at the same places. Anything else, and
+// a page that can't be cut, comes back as it was.
+export async function splitTall($: EngineInterface, shown: Shown): Promise<Shown> {
+  const before = shown.compare
+  if (shown.kind !== 'image' || (before && before.kind !== 'image')) return shown
+  const ours = wholeOf(shown), theirs = before && wholeOf(before)
+  const end = theirs ? Math.round((theirs.height * ours.width) / theirs.width) : 0
+  const height = Math.max(ours.height, end)
+  if (!isTall(ours.width, height) || !(await exists($, state.ffmpeg))) return shown
+  try {
+    const [mine, other] = await Promise.all([gapsIn($, ours), theirs ? gapsIn($, theirs) : []])
+    const cuts = planCuts(ours.width, height, theirs ? sharedGaps(mine, scaleGaps(other, theirs.width, ours.width), ours.height, end) : mine)
+    if (!cuts.length) return shown
+    const tallest = Math.max(...cuts.map(c => c.bottom - c.top))
+    const term = state.termSize && { ...state.termSize, columns: state.termSize.columns - TALL_ROOM }
+    const wide = Math.max(ours.width, Math.min(frameWidth(ours.width, tallest, term, state.cell), ours.width * 2))
+    const split = { cuts, width: ours.width, wide }
+    const made: Shown = { ...shown, whole: ours, split, ...(before ? { compare: { ...before, whole: theirs } } : {}) }
+    await Promise.all([cutParts($, made, split), made.compare && cutParts($, made.compare, split)])
+    return made
+  } catch {
+    return shown
+  }
+}
+
+export const placesOf = (shown: Shown) => placesIn((shown.screens ?? [shown]).map(s => s.split?.cuts.length ?? 0))
+
+// One part as a picture of its own; Open still opens the whole page.
+export function partOf(side: Shown, split: Split, part: number): Shown {
+  const whole = wholeOf(side)
+  const one = tallOf(side, split).parts[Math.min(part, split.cuts.length - 1)]!
+  return { ...side, ...one, source: one.path, origin: side.origin ?? side.source, whole, sourceWidth: whole.width, sourceHeight: whole.height }
+}
+
+// Several screens as handed in: { path, title?, compare? } or bare paths, as
+// an array or the same array sent as JSON text.
+export type Screen = { path: string; title?: string; compare?: string }
+export function screensOf(value: unknown): Screen[] {
+  if (typeof value === 'string') {
+    try { return screensOf(JSON.parse(value)) } catch { return [] }
+  }
+  if (!Array.isArray(value)) return []
+  const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+  return value.flatMap(v => {
+    const one = (typeof v === 'string' ? { path: v } : v ?? {}) as Record<string, unknown>
+    const path = text(one.path)
+    return path ? [{ path, title: text(one.title), compare: text(one.compare) }] : []
+  })
+}
+
+// What one screen brings to the window; the report around it is shared.
+export const screenOnly = ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split }: Shown): Shown =>
+  ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split })
+export const atScreen = (shown: Shown, screen: number): Shown => {
+  const one = shown.screens?.[screen]
+  return one ? { ...shown, compare: undefined, history: undefined, historyAt: undefined, whole: undefined, split: undefined, ...one } : shown
+}
+
 // ── tour.ts ───────────────────────────────────────────────────────────────
 // The tour's stops, and how a press in the player ticks the one it asked for.
 
@@ -2604,6 +2839,8 @@ type Player = {
   isSplit?: boolean
   // which earlier version the compared side is, when there are several
   step?: number
+  // which screen or part is up, of several (placesOf)
+  place?: number
   // the sidebar lists the versions instead of what changed
   isHistory?: boolean
   // scrolled out of view since it was last drawn
@@ -3419,22 +3656,15 @@ function Picture(ui: Ui, $: EngineInterface, site: string, shown: Shown, media: 
   return <Box width={frame.columns} height={frame.rows} justifyContent="center" alignItems="center">{image}</Box>
 }
 
-// A document's pages: back and forward, with the count between them, on
-// the left of the row under the page, where a video's skips sit. Nothing
-// plays and nothing sounds; a page is a picture the reader turns to.
-function PageButtons(ui: Ui, $: EngineInterface, site: string, media: Shown) {
+// A document's pages, a tall page's parts or several screens: back and
+// forward, with the count between them, on the left of the row under the
+// picture, where a video's skips sit. Nothing plays and nothing sounds.
+function PageButtons(ui: Ui, at: number, count: number, name: string, go: (to: number) => void) {
   const { Text, Button } = ui
-  const one = player(site)
-  const pages = media.pages!
-  const at = Math.min(one.frame, pages.count - 1)
-  const go = (to: number) => {
-    one.frame = Math.max(0, Math.min(to, pages.count - 1))
-    redraw($, site)
-  }
   return [
-    pages.count > 1 && <Button key="prev" plain dimColor={at === 0} label="‹ Prev" onPress={() => { act('page_prev'); go(at - 1) }} />,
-    <Text key="page-count" dimColor>{`Page ${at + 1} of ${pages.count}`}</Text>,
-    pages.count > 1 && <Button key="next" plain dimColor={at >= pages.count - 1} label="Next ›" onPress={() => { act('page_next'); go(at + 1) }} />,
+    count > 1 && <Button key="prev" plain dimColor={at === 0} label="‹ Prev" onPress={() => { act('page_prev'); go(Math.max(0, at - 1)) }} />,
+    <Text key="page-count" dimColor>{`${name}${at + 1} of ${count}`}</Text>,
+    count > 1 && <Button key="next" plain dimColor={at >= count - 1} label="Next ›" onPress={() => { act('page_next'); go(Math.min(count - 1, at + 1)) }} />,
   ]
 }
 
@@ -3497,6 +3727,39 @@ export function atStep(shown: Shown, site: string): Shown {
   return picked ? { ...shown, compare: picked } : shown
 }
 
+// What the window holds at its place: one screen of several, and of a tall
+// page one part on both sides, each an ordinary picture to all that follows.
+const placeAt = (shown: Shown, site: string) => Math.min(player(site).place ?? 0, placesOf(shown).length - 1)
+export function atPlace(raw: Shown, site: string): Shown {
+  const { screen, part } = placesOf(raw)[placeAt(raw, site)]!
+  const shown = atStep(atScreen(raw, screen), site)
+  const { split, compare } = shown
+  if (!split) return shown
+  return { ...partOf(shown, split, part), ...(compare ? { compare: partOf(compare, split, part) } : {}) }
+}
+function goToPlace($: EngineInterface, site: string, to: number) {
+  act('page')
+  player(site).place = Math.max(0, to)
+  redraw($, site)
+}
+
+// Beside the overview: each part's number where it starts, and a bar along
+// the part on screen.
+function Marks(ui: Ui, $: EngineInterface, site: string, shown: Shown, tall: Tall, rows: number) {
+  const { Box, Text, Button } = ui
+  const at = placeAt(shown, site)
+  const { screen, part } = placesOf(shown)[at]!
+  const first = placesOf(shown).findIndex(p => p.screen === screen)
+  const parts = Array.from({ length: rows }, (_, row) => partAtRow(tall.cuts, tall.cuts.at(-1)!.bottom, rows, row))
+  return (
+    <Box flexDirection="column" width={MARKS}>
+      {parts.map((p, row) => p !== parts[row - 1]
+        ? <Button key={`part-${p}`} plain dimColor={p !== part} label={`${p === part ? '▌' : ' '}${p + 1}`} onPress={() => goToPlace($, site, first + p)} />
+        : <Text key={`row-${row}`} color="suggestion">{p === part ? '▌' : ' '}</Text>)}
+    </Box>
+  )
+}
+
 // Puts an earlier version on the original side, read the first time it is
 // picked; the newest entry is the updated side itself.
 function pickVersion($: EngineInterface, site: string, shown: Shown, to: number) {
@@ -3505,7 +3768,8 @@ function pickVersion($: EngineInterface, site: string, shown: Shown, to: number)
   if (one.isSplit) split($, site, shown, false)
   const picked = history[to]
   if (!picked) return flip($, site, shown, false)
-  void preparedOf($, picked.path).then(version => {
+  void preparedOf($, picked.path).then(async version => {
+    if (shown.split) await cutParts($, version, shown.split)
     forgetPicture(site)
     one.step = to
     if (!one.isCompare) flip($, site, { ...shown, compare: version }, true)
@@ -4156,7 +4420,7 @@ export async function Viewer(
   viewport: { columns: number; rows: number } | undefined,
 ) {
   const ui = $.ui.resolve(e) as Ui
-  const { Box, Text, Button, Link } = ui
+  const { Box, Text, Button, Link, Image } = ui
   const one = player(site)
   const baseMedia = sideOf(shown, site)
   const docPages = baseMedia.pages
@@ -4176,18 +4440,23 @@ export async function Viewer(
   const source = media.origin ?? media.source ?? media.path
   const columns = viewport?.columns ?? 100
   const hasReport = !!(shown.change || shown.changes?.length || shown.summary?.length || shown.checks?.length || (one.isHistory && shown.history))
-  const layout = layoutOf({ columns, rows: viewport?.rows ?? 40, isPane, hasReport })
+  const tall = shown.split && tallOf(media, shown.split)
+  const beside = tall ? TALL_ROOM : 0
+  const layout = layoutOf({ columns: columns - beside, rows: viewport?.rows ?? 40, isPane, hasReport })
+  // Every part keeps one scale, the tallest's, so stepping never moves the frame.
+  const tallest = tall ? Math.max(...tall.parts.map(p => p.height)) : 0
   const isWide = layout.isWide
   const other = shown.compare ? (media === shown ? shown.compare : shown) : null
   // Each side is drawn from the copy that fits its box (see fitCopy).
   // iTerm2 scales a picture into its box itself, so it never needs a copy
   // fitted to the box (which also shrank the box after the first draw).
-  if (state.cell && state.terminalName !== 'iterm2') for (const side of [media, other]) if (side && side.kind !== 'document') fitCopy($, site, side, pixelsFor(targetBox(side.width, side.height, layout, state.cell), state.cell, side.width / side.height))
+  if (state.cell && state.terminalName !== 'iterm2') for (const side of [media, other]) if (side && side.kind !== 'document') fitCopy($, site, side, pixelsFor(targetBox(side.width, tallest || side.height, layout, state.cell), state.cell, side.width / (tallest || side.height)))
   // This side's own box, and the frame it sits in: Original and Updated
   // share the larger of their two boxes, so switching never moves the layout
   // and each side draws whole at its own size, centred.
-  const own = drawBox(media.width, media.height, layout, state.cell)
-  const theirs = other ? drawBox(other.width, other.height, layout, state.cell) : own
+  const frame = tall && drawBox(media.width, (tallest * media.width) / shown.split!.wide, layout, state.cell)
+  const own = frame ? { columns: frame.columns, rows: Math.max(1, Math.round((frame.rows * media.height * shown.split!.wide) / media.width / tallest)) } : drawBox(media.width, media.height, layout, state.cell)
+  const theirs = frame ?? (other ? drawBox(other.width, other.height, layout, state.cell) : own)
   const box = { columns: Math.max(own.columns, theirs.columns), rows: Math.max(own.rows, theirs.rows) }
   noteLayout(site, { columns, rows: viewport?.rows, room: `${layout.maxCols}x${layout.maxRows}`, isWide, picture: `${media.width}x${media.height}`, box: `${own.columns}x${own.rows}`, frame: `${box.columns}x${box.rows}` })
   if (state.cell && !settings.standard_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
@@ -4205,10 +4474,11 @@ export async function Viewer(
   // Copy path is dropped only when the row under the picture has no room for
   // it. The row is as wide as the controls, not the picture: a tall, thin
   // picture still has a full row of buttons under it.
-  const actionsRow = Math.max(box.columns, Math.min(Math.max(CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8))
+  const stageColumns = box.columns + beside
+  const actionsRow = Math.max(stageColumns, Math.min(Math.max(CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8))
   const isNarrow = actionsRow < (frames ? 50 : 38)
   // Under the player the report takes at least a readable width, even beside a tall, thin picture.
-  const below = hasReport && !isWide ? Math.max(box.columns, Math.min(layout.inner, 72)) : box.columns
+  const below = hasReport && !isWide ? Math.max(stageColumns, Math.min(layout.inner, 72)) : stageColumns
   const checks = media.checks ?? []
   const passed = checks.filter(c => c.ok).length
   const prNumber = shown.pr?.match(/\/pull\/(\d+)/)?.[1]
@@ -4236,6 +4506,10 @@ export async function Viewer(
   // Meanwhile the frame last on screen, or the copy's poster, is drawn. A copy
   // made for a resized window has no poster: only the chunk at the playhead
   // is cut for it.
+  if (tall && (await isGone($, media.source!)) && !(await isGone($, media.whole!.path))) {
+    void $.clock.sleep(0).then(() => cutParts($, media, shown.split!)).then(() => redraw($, site), () => undefined)
+    return <Box width={stageColumns} height={box.rows} justifyContent="center" alignItems="center"><Text dimColor>Loading…</Text></Box>
+  }
   let file = plainAt(media, one.frame)
   if (await isGone($, file)) {
     if (!media.source || media.source === file || (await isGone($, media.source))) {
@@ -4310,15 +4584,27 @@ export async function Viewer(
   // ...but never wider than the window has room for.
   // At least the controls' width, and the title bar's tabs with a little title.
   // A document's row holds the page buttons and the actions side by side.
-  const controlsMin = Math.min(Math.max(docPages ? DOC_CONTROLS_MIN : CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8)
-  const rowWidth = Math.max(box.columns, controlsMin)
+  const places = placesOf(shown).length
+  const pager = docPages
+    ? PageButtons(ui, Math.min(one.frame, docPages.count - 1), docPages.count, 'Page ', to => { one.frame = to; redraw($, site) })
+    : places > 1 && PageButtons(ui, placeAt(shown, site), places, '', to => goToPlace($, site, to))
+  const strip = tall && fit(tall.strip.width, tall.strip.height, STRIP, layout.maxRows, state.cell, false)
+  const picture = Picture(ui, $, site, shown, media, own, pic, box)
+  const controlsMin = Math.min(Math.max(pager ? DOC_CONTROLS_MIN : CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8)
+  const rowWidth = Math.max(stageColumns, controlsMin)
   const stage = (
     <Box flexDirection="column" width={rowWidth} alignItems="center">
-      {Picture(ui, $, site, shown, media, own, pic, box)}
+      {tall && strip && Image ? (
+        <Box flexDirection="row" gap={1}>
+          <Image key="overview" source={await pngSource($, tall.strip.path)} columns={strip.columns} rows={strip.rows} alt=" " />
+          {Marks(ui, $, site, shown, tall, strip.rows)}
+          {picture}
+        </Box>
+      ) : picture}
       {frames && Scrub(ui, $, site, media, rowWidth, shown)}
       <Box flexDirection="row" justifyContent="space-between" columnGap={2} flexWrap="wrap" width={rowWidth}>
         <Box flexDirection="row" columnGap={2}>
-          {docPages && PageButtons(ui, $, site, media)}
+          {pager}
           {/* Audio with no way to be heard (no ffplay, or the session's speakers
               are another room's) plays silently; that must be said, not silent. */}
           {frames && media.kind === 'audio' && !soundUsable() && <Text dimColor>♪ no sound in this session</Text>}
@@ -4335,7 +4621,7 @@ export async function Viewer(
   )
 
   return (
-    <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={(isWide ? Math.max(box.columns, controlsMin) + SIDE + 3 : Math.max(box.columns, controlsMin, below)) + 4}>
+    <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={(isWide ? rowWidth + SIDE + 3 : Math.max(rowWidth, below)) + 4}>
       {TitleBar(ui, $, site, shown, { checks })}
       {!hasReport && prLink && (
         <Box flexDirection="row" gap={2}>
@@ -4438,10 +4724,12 @@ async function SplitView(
 // The one line a show call's row reads: what it shows, and what with.
 export function toolLine(tool: string, input: unknown, isRunning: boolean): string {
   const i = (input ?? {}) as { path?: string; title?: string; compare?: string; compare_label?: string; checks?: unknown[] }
-  const what = i.title ?? i.path?.split('/').pop() ?? ''
+  const screens = screensOf((input as { screens?: unknown } | null)?.screens)
+  const what = i.title ?? (i.path ?? screens[0]?.path)?.split('/').pop() ?? ''
   const extra = [
     i.compare ? `vs ${i.compare_label ?? i.compare.split('/').pop()}` : '',
     i.checks?.length ? `${i.checks.length} checks` : '',
+    screens.length > 1 ? `${screens.length} screens` : '',
   ].filter(Boolean)
   const verb = tool.endsWith('video') ? (isRunning ? 'Cutting video' : 'Video') : tool.endsWith('html') ? (isRunning ? 'Rendering page' : 'Page') : tool.endsWith('audio') ? (isRunning ? 'Cutting audio' : 'Audio') : tool.endsWith('document') ? (isRunning ? 'Rasterizing document' : 'Document') : isRunning ? 'Loading image' : 'Image'
 
@@ -5526,9 +5814,32 @@ const TOOL_INPUT = {
 }
 
 // A picture needs no timed checks, play button or custom list heading.
-const IMAGE_INPUT = {
+const PICTURE_INPUT = {
   ...TOOL_INPUT,
   properties: Object.fromEntries(Object.entries(TOOL_INPUT.properties).filter(([k]) => !['checks', 'compare_checks', 'changes_title'].includes(k))),
+}
+
+const IMAGE_INPUT = {
+  ...PICTURE_INPUT,
+  properties: {
+    ...PICTURE_INPUT.properties,
+    screens: {
+      type: 'array',
+      description: 'Several screenshots in one window, stepped through, used in place of path: { path, title?, compare? }',
+      items: { type: 'object', properties: { path: { type: 'string' }, title: { type: 'string' }, compare: { type: 'string' } }, required: ['path'] },
+    },
+  },
+  required: [],
+}
+
+// One more screen of a window, kept and cut like the first.
+async function prepareScreen($: EngineInterface, screen: Screen, label: string | undefined): Promise<Shown> {
+  const path = await locate($, screen.path)
+  if (!MEDIA.test(path) || VIDEO.test(path)) throw new Error(`not an image: ${path}`)
+  const kept = await storeVersion($, path, screen.title ?? '', screen.title, undefined).catch(() => ({ real: path, copy: path }))
+  const shown: Shown = { ...(await prepare($, kept.copy, screen.title ?? path.split('/').pop())), origin: kept.real }
+  if (screen.compare) shown.compare = { ...(await prepare($, await locate($, screen.compare), label ?? 'Original')), label }
+  return screenOnly(await splitTall($, shown))
 }
 
 export const register: Register = on => {
@@ -5633,7 +5944,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'show_document',
       description: `Shows a local document inline in the terminal, as pages the person can turn through. Accepts PDF, Markdown (.md or .markdown) and Mermaid (.mmd or .mermaid); Mermaid fenced blocks in Markdown become diagrams. Use it when the user asks to see or read a report, a PDF, a Markdown document or a diagram you wrote. The person sees the pages; you do not. Pass path and an optional title. There is no playback: Previous/Next turn pages. PDF needs poppler (pdftoppm, pdfinfo); Markdown and Mermaid also need Chrome or Chromium, with Mermaid shipped offline. ${SCRATCH_NOTE}`,
-      inputSchema: IMAGE_INPUT,
+      inputSchema: PICTURE_INPUT,
       isDeferred: false,
     })
     // Only with a browser to render pages: without one, Claude screenshots
@@ -5641,7 +5952,7 @@ export const register: Register = on => {
     if (state.chrome) await $.tool.register({
       name: 'show_html',
       description: 'Shows a local HTML file as a static preview inline in the terminal, using Chrome or Chromium. Accepts .html and .htm files. The preview is a fixed 1280 by 800 viewport, not an interactive page: scrolling, forms and sound work only after the person chooses Open page in their browser. Use it for HTML reports, page designs and small artifacts you have made. Pass path and an optional title; changes, summary and previous work as for show_image. No URL navigation. The file may execute scripts while Chrome renders it; use only pages you intend to render. The person sees the preview; you do not.',
-      inputSchema: IMAGE_INPUT,
+      inputSchema: PICTURE_INPUT,
       isDeferred: false,
     })
     await $.tool.register({
@@ -5654,7 +5965,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'show_image',
       description:
-        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
+        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nFor a page longer than the screen, or a flow over several, capture one viewport at a time and pass the files together as \`screens\`, not one full-page screenshot.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
       inputSchema: IMAGE_INPUT,
       isDeferred: false,
     })
@@ -5717,7 +6028,7 @@ export const register: Register = on => {
     }
     if (!arg) return { text: 'Usage: /img <path>' }
     try {
-      const shown = await prepare($, arg)
+      const shown = await splitTall($, await prepare($, arg))
       // Drawn in the chat, in this command's own row, by the CommandOutput hook.
       const id = keyOf(`${arg}|${await $.clock.now()}`).slice(0, 10)
       shownById.set(id, shown)
@@ -5797,8 +6108,15 @@ export const register: Register = on => {
   on('tool.call', { tool: /^mcp__show-your-work__show_(image|video|html|audio|document)$/ }, async ($, e) => {
     const input = { ...e } as unknown as {
       path?: string; title?: string; change?: string; pr?: string; changes?: KeyChange[]; summary?: Summary[]; url?: string; checks?: Check[]
-      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; previous?: string; changes_title?: string
+      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string
     }
+    const screens = screensOf(input.screens)
+    if (!input.path && screens[0]) {
+      input.path = screens[0].path
+      input.compare ??= screens[0].compare
+    }
+    const more = screens.filter(s => s.path !== input.path)
+    const firstTitle = screens.find(s => s.path === input.path)?.title
     if (!input.path) return { deny: 'A path is needed.' }
     await setUp($)
     // The history's copy of a file that then can't be shown goes again.
@@ -5871,7 +6189,18 @@ export const register: Register = on => {
       }
       if (!shown.frames && kept.copy !== kept.real)
         remember(kept.copy, { kind: shown.kind, path: shown.path, source: shown.source, width: shown.width, height: shown.height, title: 'Original', generation: shown.generation })
-      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`
+      Object.assign(shown, await splitTall($, shown))
+      if (more.length) {
+        if (shown.kind !== 'image') throw new Error(`not an image: ${input.path}`)
+        const titled = (s: Shown, name = s.title): Shown => ({ ...s, title: input.title ? `${input.title} · ${name}` : name })
+        shown.screens = [
+          titled(screenOnly(shown), firstTitle ?? input.path.split('/').pop()),
+          ...(await Promise.all(more.map(s => prepareScreen($, s, input.compare_label)))).map(s => titled(s)),
+        ]
+      }
+      const places = placesOf(shown).length
+      const inParts = places > (shown.screens?.length ?? 1) ? `, in ${places} parts` : ''
+      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.screens ? `${shown.screens.length} screens` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`}${inParts}`
       const checks = [...(shown.checks ?? []), ...(shown.compare?.checks ?? [])]
       track(shown.frames ? 'video_shown' : 'image_shown', {
         format: (input.path.match(/\.([a-z0-9]+)$/i)?.[1] ?? 'none').toLowerCase().slice(0, 5),
@@ -5957,7 +6286,7 @@ export const register: Register = on => {
       await ensureSettings($)
       const shown = await shownOf($, props.output)
       if (!shown) return next(e)
-      view = atStep(shown, e.requestId)
+      view = atPlace(shown, e.requestId)
       tree = await Viewer($, e, view, e.requestId, false, e.viewport)
       drawn.set(e.requestId, { key, tree, view })
       if (kept?.view === undefined) noteDrawn(e.requestId, view.width, view.height)
@@ -5980,7 +6309,7 @@ export const register: Register = on => {
     const shown = await read($, current)
     if (!shown) return <Text dimColor>Nothing to show yet. Run /img path/to/file</Text>
 
-    return Viewer($, e, atStep(shown, PANE), PANE, true, paneSize(e.viewport, e.props as PaneProps))
+    return Viewer($, e, atPlace(shown, PANE), PANE, true, paneSize(e.viewport, e.props as PaneProps))
   })
 
   on('command.run', { command: 'show-your-work' }, async ($, invoked) => {
@@ -6038,7 +6367,7 @@ export const register: Register = on => {
       }
       const one = player(e.requestId)
       if (row.onScreen === null && one.timer) stop($, e.requestId)
-      return Viewer($, e, atStep(shown, e.requestId), e.requestId, false, e.viewport)
+      return Viewer($, e, atPlace(shown, e.requestId), e.requestId, false, e.viewport)
     }
     if (row.command !== PLUGIN) return next(e)
     if (/^tour$/i.test(row.args?.trim() ?? '') || (row.text ?? '').includes(TOUR_TEXT)) {

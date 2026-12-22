@@ -57,6 +57,8 @@ Whatever Claude designs, you see it right in the chat: landing pages, app screen
 - **Compare Directions:** Several concepts show together, so you can pick one at a glance instead of opening files one by one.
 - **Every Version Kept:** Each new version lands in the same player, and History lets you step back through every earlier draft.
 - **Before and After:** Switch between the old and new design, or put them side by side, to see exactly what changed.
+- **Long Pages:** A tall page is cut into screen-sized parts you can read, with a small overview that shows where each part sits.
+- **Several Screens:** The steps of a flow, or one page at several sizes, open in one window you step through.
 
 ### Video
 
@@ -248,6 +250,18 @@ The plugin gives Claude five tools: `show_image`, `show_video`, `show_html` (a s
   "summary": [                      // the test results, at most three lines
     { "label": "Billing: toggle works", "ok": true, "passed": 1, "total": 1 },
     { "label": "Layout: plans, buttons", "ok": true, "passed": 3, "total": 3 }
+  ]
+}
+```
+
+For several screenshots in one window, `show_image` takes `screens` in place of `path`:
+
+```jsonc
+{
+  "title": "Sign-up",
+  "screens": [
+    { "path": "qa/form.png", "title": "Form", "compare": "qa/form-before.png" },
+    { "path": "qa/done.png", "title": "Done" }
   ]
 }
 ```

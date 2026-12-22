@@ -7,6 +7,7 @@ import type { Check, Frames, Shown } from '../types'
 import { fileUrl, runTool, state } from './state'
 import { frameWidth, PX_MAX, SIDEBAR, unmeasuredWidth } from './layout'
 import { debug } from './diagnostics'
+import { isTall } from './parts'
 
 // Deletes the oldest frame folders until the cache is under $1 KB, keeping the
 // newest two and the ones named in $2; only inside a folder this user owns.
@@ -1313,6 +1314,7 @@ export async function prepare($: EngineInterface, raw: string, title?: string, k
   // The terminal reads the file itself, so only a picture past what any
   // screen shows is shrunk.
   const dims = await pngSize($, png)
+  const whole = { path: png, ...dims }
   if (Math.max(dims.width, dims.height) > MAX_STILL) {
     state.generation += 1
     const small = `${state.TMP}/${png.split('/').pop()!.replace(/\.png$/i, '')}-${state.generation}-small.png`
@@ -1338,5 +1340,5 @@ export async function prepare($: EngineInterface, raw: string, title?: string, k
   }
   state.generation += 1
 
-  return { kind: 'image', path: png, source: real, ...(await pngSize($, png)), sourceWidth: dims.width, sourceHeight: dims.height, title: name, generation: state.generation }
+  return { kind: 'image', path: png, source: real, ...(await pngSize($, png)), sourceWidth: dims.width, sourceHeight: dims.height, title: name, generation: state.generation, ...(isTall(dims.width, dims.height) ? { whole } : {}) }
 }

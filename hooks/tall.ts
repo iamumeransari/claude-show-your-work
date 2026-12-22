@@ -34,15 +34,15 @@ async function gapsIn($: EngineInterface, whole: Part): Promise<Gap[]> {
 
 // A side's parts and its overview, by where they are kept.
 export type Tall = { dir: string; cuts: Cut[]; parts: Part[]; strip: Part }
-export function tallOf(side: Shown, split: Split): Tall {
+export function tallOf(side: Shown, plan: Split): Tall {
   const whole = wholeOf(side)
-  const cuts = scaleCuts(split.cuts, split.width, whole.width)
+  const cuts = scaleCuts(plan.cuts, plan.width, whole.width)
   const bottom = cuts.at(-1)!.bottom
-  const dir = `${state.TMP}/s-${keyOf(`${whole.path}|${split.wide}|${JSON.stringify(cuts)}`)}`
+  const dir = `${state.TMP}/s-${keyOf(`${whole.path}|${plan.wide}|${JSON.stringify(cuts)}`)}`
   const height = Math.min(STRIP_HEIGHT, bottom)
   return {
     dir, cuts,
-    parts: cuts.map((c, i) => ({ path: `${dir}/${i + 1}.png`, width: split.wide, height: Math.round(((c.bottom - c.top) * split.wide) / whole.width) })),
+    parts: cuts.map((c, i) => ({ path: `${dir}/${i + 1}.png`, width: plan.wide, height: Math.round(((c.bottom - c.top) * plan.wide) / whole.width) })),
     strip: { path: `${dir}/strip.png`, width: Math.max(1, Math.round((whole.width * height) / bottom)), height },
   }
 }
@@ -50,8 +50,8 @@ export function tallOf(side: Shown, split: Split): Tall {
 // Cut in a folder of its own and moved into place whole, so a draw never
 // reads a part still being written.
 const cutting = new Map<string, Promise<void>>()
-export function cutParts($: EngineInterface, side: Shown, split: Split): Promise<void> {
-  const { dir, cuts, parts, strip } = tallOf(side, split)
+export function cutParts($: EngineInterface, side: Shown, plan: Split): Promise<void> {
+  const { dir, cuts, parts, strip } = tallOf(side, plan)
   const job = cutting.get(dir) ?? (async () => {
     if (await exists($, strip.path)) return
     state.generation += 1
@@ -89,9 +89,9 @@ export async function splitTall($: EngineInterface, shown: Shown): Promise<Shown
     const tallest = Math.max(...cuts.map(c => c.bottom - c.top))
     const term = state.termSize && { ...state.termSize, columns: state.termSize.columns - TALL_ROOM }
     const wide = Math.max(ours.width, Math.min(frameWidth(ours.width, tallest, term, state.cell), ours.width * 2))
-    const split = { cuts, width: ours.width, wide }
-    const made: Shown = { ...shown, whole: ours, split, ...(before ? { compare: { ...before, whole: theirs } } : {}) }
-    await Promise.all([cutParts($, made, split), made.compare && cutParts($, made.compare, split)])
+    const plan = { cuts, width: ours.width, wide }
+    const made: Shown = { ...shown, whole: ours, split: plan, ...(before ? { compare: { ...before, whole: theirs } } : {}) }
+    await Promise.all([cutParts($, made, plan), made.compare && cutParts($, made.compare, plan)])
     return made
   } catch {
     return shown
@@ -101,9 +101,9 @@ export async function splitTall($: EngineInterface, shown: Shown): Promise<Shown
 export const placesOf = (shown: Shown) => placesIn((shown.screens ?? [shown]).map(s => s.split?.cuts.length ?? 0))
 
 // One part as a picture of its own; Open still opens the whole page.
-export function partOf(side: Shown, split: Split, part: number): Shown {
+export function partOf(side: Shown, plan: Split, part: number): Shown {
   const whole = wholeOf(side)
-  const one = tallOf(side, split).parts[Math.min(part, split.cuts.length - 1)]!
+  const one = tallOf(side, plan).parts[Math.min(part, plan.cuts.length - 1)]!
   return { ...side, ...one, source: one.path, origin: side.origin ?? side.source, whole, sourceWidth: whole.width, sourceHeight: whole.height }
 }
 
@@ -124,8 +124,8 @@ export function screensOf(value: unknown): Screen[] {
 }
 
 // What one screen brings to the window; the report around it is shared.
-export const screenOnly = ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split }: Shown): Shown =>
-  ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split })
+export const screenOnly = ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split: plan }: Shown): Shown =>
+  ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split: plan })
 export const atScreen = (shown: Shown, screen: number): Shown => {
   const one = shown.screens?.[screen]
   return one ? { ...shown, compare: undefined, history: undefined, historyAt: undefined, whole: undefined, split: undefined, ...one } : shown

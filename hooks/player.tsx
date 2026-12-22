@@ -922,9 +922,9 @@ const placeAt = (shown: Shown, site: string) => Math.min(player(site).place ?? 0
 export function atPlace(raw: Shown, site: string): Shown {
   const { screen, part } = placesOf(raw)[placeAt(raw, site)]!
   const shown = atStep(atScreen(raw, screen), site)
-  const { split, compare } = shown
-  if (!split) return shown
-  return { ...partOf(shown, split, part), ...(compare ? { compare: partOf(compare, split, part) } : {}) }
+  const { split: plan, compare } = shown
+  if (!plan) return shown
+  return { ...partOf(shown, plan, part), ...(compare ? { compare: partOf(compare, plan, part) } : {}) }
 }
 function goToPlace($: EngineInterface, site: string, to: number) {
   act('page')

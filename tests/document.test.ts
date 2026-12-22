@@ -228,3 +228,23 @@ test('a pdf shown again reuses its pages without new work', async () => {
   expect(after.every(a => a[0] === '/usr/bin/pdfinfo')).toBe(true)
   expect(m.runs.some(a => a[0] === '/usr/bin/pdftoppm' && a !== m.runs.find(r => r[0] === '/usr/bin/pdftoppm'))).toBe(false)
 })
+
+test('image, link, code and emphasis marks inside one another never break a tag', () => {
+  const page = 'https://e.com/x'
+  for (const md of ['![ ![x][r] ](a.png)\n\n[r]: b.png', '![ ![x](b.png) ][r]\n\n[r]: a.png', '![ `x` ](a.png)', `![ [x](${page}) ](a.png)`, '![**a](b.png) **c** ![d](e*.png)*']) {
+    const tags = markdownBody(md).match(/<img [^>]*>/g) ?? []
+    expect(tags.length).toBeGreaterThan(0)
+    for (const tag of tags) expect(tag).toMatch(/^<img src="[^"<>]*" alt="[^"<>]*">$/)
+  }
+})
+
+test('a link may still hold a picture, code and emphasis', () => {
+  expect(markdownBody('[![Badge](b.png)](https://e.com/x)')).toContain('<a href="https://e.com/x"><img src="b.png" alt="Badge"></a>')
+  expect(markdownBody('[**bold** `code`](https://e.com/a_b*c)')).toContain('<a href="https://e.com/a_b*c"><b>bold</b> <code>code</code></a>')
+})
+
+test('the marks that hold a finished tag\'s place cannot be written in a document', () => {
+  const html = markdownBody('![x](a.png) ![y][r]\n\n[r]: b\uE000\uE0000\uE0010\uE001.png')
+  for (const tag of html.match(/<img [^>]*>/g) ?? []) expect(tag).toMatch(/^<img src="[^"<>]*" alt="[^"<>]*">$/)
+  expect(html).not.toMatch(/[\uE000\uE001]/)
+})

@@ -1681,12 +1681,17 @@ const imageSrc = (src: string) =>
   /^data:image\/(png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i.test(src) || /^https?:\/\//i.test(src) || !/^[a-z][a-z0-9+.-]*:/i.test(src) || /^[A-Za-z]:[\\/]/.test(src)
 
 const inline = (raw: string, refs: Map<string, string> = new Map()) => {
-  let t = escapeText(raw)
-  t = t.replace(/`([^`]+)`/g, '<code>$1</code>')
+  // Finished tags are put aside, so no later rule reads or cuts into one.
+  const tags: string[] = []
+  const aside = (tag: string) => `\uE000${tags.push(tag) - 1}\uE001`
+  const isAside = /\uE000\d+\uE001/g
+  const bare = (text: string) => text.replace(isAside, '').replace(/[\uE000\uE001]/g, '')
+  let t = escapeText(bare(raw))
+  t = t.replace(/`([^`]+)`/g, (_m, code: string) => aside(`<code>${code}</code>`))
   // Images go first, so a link never takes the brackets of one. ![alt](src),
   // ![alt][ref] and ![alt] with [ref]: src defined anywhere in the document.
   const img = (alt: string, src: string | undefined) =>
-    src && imageSrc(src) ? `<img src="${src.replace(/\s/g, '')}" alt="${alt}">` : alt
+    src && imageSrc(src) ? aside(`<img src="${bare(src.replace(/\s/g, ''))}" alt="${bare(alt)}">`) : alt
   t = t.replace(/!\[([^\]]*)\]\(\s*(?:&lt;)?([^)\s]+?)(?:&gt;)?(?:\s+&quot;[^)]*&quot;)?\s*\)/g, (_m, alt: string, src: string) => img(alt, src))
   t = t.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (_m, alt: string, ref: string) => img(alt, refs.get((ref || alt).toLowerCase())))
   t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
@@ -1694,8 +1699,8 @@ const inline = (raw: string, refs: Map<string, string> = new Map()) => {
   // A link's target is a page or a file only: anything with a scheme another
   // than http(s), and any scheme a browser might act on, is refused.
   t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, href: string) =>
-    /^https?:\/\//i.test(href) ? `<a href="${href}">${label}</a>` : label)
-  return t
+    /^https?:\/\//i.test(href) ? `${aside(`<a href="${bare(href).replace(/<[^>]*>/g, '')}">`)}${label}</a>` : label)
+  return t.replace(isAside, at => tags[Number(at.slice(1, -1))]!)
 }
 
 export function markdownBody(text: string): string {

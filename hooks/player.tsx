@@ -164,11 +164,11 @@ function fitCopy($: EngineInterface, site: string, m: Shown, need: number) {
   let made = copies.get(key)
   if (!made) copies.set(key, (made = new Map()))
   if (!made.has(m.width)) made.set(m.width, { path: m.path, width: m.width, height: m.height, generation: m.generation, frames: m.frames })
-  // Standard keeps its behaviour from before Picture size: the widest copy is
+  // Medium keeps its behaviour from before Picture size: the widest copy is
   // drawn, and a copy is only ever made bigger, at the width the box needs.
   // Its box hardly changes between window sizes, so it never pays for copies
   // after a resize. Large draws and makes fitted copies (above).
-  const isFitted = !settings.standard_size
+  const isFitted = settings.large_size
   const widths = [...made.keys()]
   const best = made.get(isFitted ? bestCopy(widths, need)! : Math.max(...widths))!
   if (best.path !== m.path) Object.assign(m, best)
@@ -493,7 +493,7 @@ async function blit($: EngineInterface, site: string, key: string, media: Shown,
       noteDrawn(site, media.width, media.height)
       const box = players.get(site)?.box
       event('frame', { site, frame: job.frame, width: media.width, box: box && `${box.columns}x${box.rows}`, ms: Date.now() - at })
-      if (box && state.cell && !settings.standard_size && isWiderThanBox(media.width, box.columns, state.cell.width)) problem('frame_wider_than_box', { site, width: media.width, box: `${box.columns}x${box.rows}`, cell: state.cell.width })
+      if (box && state.cell && settings.large_size && isWiderThanBox(media.width, box.columns, state.cell.width)) problem('frame_wider_than_box', { site, width: media.width, box: `${box.columns}x${box.rows}`, cell: state.cell.width })
       lane.last = job.file
       job = lane.next
       lane.next = undefined
@@ -1655,7 +1655,7 @@ export async function Viewer(
   const theirs = frame ?? (other ? drawBox(other.width, other.height, layout, state.cell) : own)
   const box = { columns: Math.max(own.columns, theirs.columns), rows: Math.max(own.rows, theirs.rows) }
   noteLayout(site, { columns, rows: viewport?.rows, room: `${layout.maxCols}x${layout.maxRows}`, isWide, picture: `${media.width}x${media.height}`, box: `${own.columns}x${own.rows}`, frame: `${box.columns}x${box.rows}` })
-  if (state.cell && !settings.standard_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
+  if (state.cell && settings.large_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
   if (!state.cell && state.canImage && !state.inTmux && !hasReportedNoCell) {
     hasReportedNoCell = true
     problem('no_cell_size', { terminal: state.terminalName })

@@ -37,7 +37,7 @@ export function layoutOf(room: Room): Layout {
   // The window's border and padding; a pane has no row border of its own.
   const inner = room.columns - (room.isPane ? 6 : 10)
   const space = inner - (isWide ? SIDE + 3 : 0)
-  // Picture size (settings): Large is Standard times SIZE_STEP, every limit
+  // Picture size (settings): Large is Medium times SIZE_STEP, every limit
   // scaled by the same fixed factor, so a picture's size stays predictable.
   const step = sizeStep()
   const maxCols = Math.max(1, Math.max(Math.min(space, 24), Math.min(space, Math.round((room.isPane ? 220 : 120) * step))))
@@ -57,7 +57,7 @@ export const drawBox = (width: number, height: number, layout: Layout, px: Cell 
 // boxes are whole rows, so a wide picture sized by width alone falls short.
 // Large (Picture size) scales every size limit by this one factor.
 export const SIZE_STEP = 1.5
-export const sizeStep = () => (settings.standard_size ? 1 : SIZE_STEP)
+export const sizeStep = () => (settings.large_size ? SIZE_STEP : 1)
 // The Herdr app reports no cell size, so this fallback is the width every
 // frame is cut at. 1600 px takes about a second to land there and the clip
 // blinks black between frames. 960 is still sharp in the box and arrives in time.
@@ -512,7 +512,7 @@ export const docPrintArgv = (chrome: string, html: string, pdf: string) => [
 // How a document's preparation failed, in words the person and Claude get.
 export const docErrorOf = (why: string, name: string) => {
   if (why === 'poppler') return { kind: 'other' as const, message: `documents need poppler's pdftoppm and pdfinfo, which aren't installed. Install them (for example \`sudo apt install poppler-utils\` or \`brew install poppler\`), restart Claude Code, then show ${name} again.` }
-  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, restart Claude Code, then show ${name} again.` }
+  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, or set SHOW_YOUR_WORK_BROWSER to the full path of another Chromium-based browser, restart Claude Code, then show ${name} again.` }
   if (why === 'pages') return { kind: 'other' as const, message: `${name} has more than ${DOC_MAX_PAGES} pages, more than the player shows. Show a shorter extract of it instead.` }
   if (why === 'mermaid') return { kind: 'other' as const, message: `${name} has a Mermaid diagram that could not be drawn, so the document was not shown. Fix the diagram's syntax and show it again.` }
   return { kind: 'other' as const, message: `${name} couldn't be read as a document: ${why}` }
@@ -537,7 +537,7 @@ export const domHasError = (dom: string) => dom.includes('data-syw-document="err
 // The rendered page's look. Bump this when documentHtml's output changes:
 // the cache folder's name carries it, so every file re-renders once with the
 // new look while the old folders wait for the week-old cleanup.
-const DOC_STYLE = 'v3'
+const DOC_STYLE = 'v4'
 
 function mermaidAsset($: EngineInterface) { return `${$.plugin.root}/assets/vendor/mermaid.min.js` }
 
@@ -2998,11 +2998,11 @@ function fitCopy($: EngineInterface, site: string, m: Shown, need: number) {
   let made = copies.get(key)
   if (!made) copies.set(key, (made = new Map()))
   if (!made.has(m.width)) made.set(m.width, { path: m.path, width: m.width, height: m.height, generation: m.generation, frames: m.frames })
-  // Standard keeps its behaviour from before Picture size: the widest copy is
+  // Medium keeps its behaviour from before Picture size: the widest copy is
   // drawn, and a copy is only ever made bigger, at the width the box needs.
   // Its box hardly changes between window sizes, so it never pays for copies
   // after a resize. Large draws and makes fitted copies (above).
-  const isFitted = !settings.standard_size
+  const isFitted = settings.large_size
   const widths = [...made.keys()]
   const best = made.get(isFitted ? bestCopy(widths, need)! : Math.max(...widths))!
   if (best.path !== m.path) Object.assign(m, best)
@@ -3327,7 +3327,7 @@ async function blit($: EngineInterface, site: string, key: string, media: Shown,
       noteDrawn(site, media.width, media.height)
       const box = players.get(site)?.box
       event('frame', { site, frame: job.frame, width: media.width, box: box && `${box.columns}x${box.rows}`, ms: Date.now() - at })
-      if (box && state.cell && !settings.standard_size && isWiderThanBox(media.width, box.columns, state.cell.width)) problem('frame_wider_than_box', { site, width: media.width, box: `${box.columns}x${box.rows}`, cell: state.cell.width })
+      if (box && state.cell && settings.large_size && isWiderThanBox(media.width, box.columns, state.cell.width)) problem('frame_wider_than_box', { site, width: media.width, box: `${box.columns}x${box.rows}`, cell: state.cell.width })
       lane.last = job.file
       job = lane.next
       lane.next = undefined
@@ -4489,7 +4489,7 @@ export async function Viewer(
   const theirs = frame ?? (other ? drawBox(other.width, other.height, layout, state.cell) : own)
   const box = { columns: Math.max(own.columns, theirs.columns), rows: Math.max(own.rows, theirs.rows) }
   noteLayout(site, { columns, rows: viewport?.rows, room: `${layout.maxCols}x${layout.maxRows}`, isWide, picture: `${media.width}x${media.height}`, box: `${own.columns}x${own.rows}`, frame: `${box.columns}x${box.rows}` })
-  if (state.cell && !settings.standard_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
+  if (state.cell && settings.large_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
   if (!state.cell && state.canImage && !state.inTmux && !hasReportedNoCell) {
     hasReportedNoCell = true
     problem('no_cell_size', { terminal: state.terminalName })
@@ -4873,11 +4873,13 @@ export const state = {
 export const SETTINGS = [
   { field: 'stable_updates', title: 'Updates', options: ['Stable releases', 'Latest'], text: 'Automatically install plugin updates from GitHub' },
   { field: 'usage_stats', title: 'Usage data', options: ['Share anonymously', "Don't share"], text: 'Helps fix bugs and improve the product experience. No sensitive data is ever shared' },
-  { field: 'standard_size', title: 'Picture size', options: ['Standard', 'Large'], text: 'Large shows pictures and videos one and a half times bigger' },
+  { field: 'large_size', title: 'Picture size', options: ['Large', 'Medium'], text: 'Large shows pictures and videos one and a half times bigger' },
 ] as const
 export type Field = (typeof SETTINGS)[number]['field']
 // Each switch is true on its first option, the default.
-export const settings: Record<Field, boolean> = { stable_updates: true, usage_stats: true, standard_size: true }
+// (Before 1.3.0 the size was `standard_size`, saved with every other choice even
+// when nobody picked it, so it isn't read: everyone starts on Large.)
+export const settings: Record<Field, boolean> = { stable_updates: true, usage_stats: true, large_size: true }
 
 // A path as a file URL, percent-encoded a segment at a time so nothing in the
 // name can close an attribute. A Windows drive path C:/x needs file:///C:/x.
@@ -5205,7 +5207,7 @@ export const earlierNo = (consent: unknown, statsOff: unknown, updatesOff: unkno
 }
 
 // Reads the saved settings once per plugin load. A reload starts with the
-// defaults in memory, and without this pictures would be laid out as Standard
+// defaults in memory, and without this pictures would be laid out as Large
 // until the next session start.
 let hasLoadedSettings = false
 export async function ensureSettings($: EngineInterface) {
@@ -5229,8 +5231,8 @@ async function switchSetting($: EngineInterface, field: Field, value: boolean) {
   await $.store.set('settings', { ...settings })
   // The profile keeps the install's current choice of update channel.
   if (field === 'stable_updates') track('settings_changed', { $set: { update_channel: value ? 'stable' : 'latest' } })
-  if (field === 'standard_size') {
-    track('settings_changed', { $set: { picture_size: value ? 'standard' : 'large' } })
+  if (field === 'large_size') {
+    track('settings_changed', { $set: { picture_size: value ? 'large' : 'medium' } })
     // Players already on screen redraw at the new size.
     redraw($)
   }
@@ -5722,7 +5724,7 @@ export function setUp($: EngineInterface): Promise<void> {
     if (picked && picked.exitCode === 0 && picked.stdout.trim().startsWith('/')) state.TMP = picked.stdout.trim()
     // A login shell finds ffmpeg where the person's profile puts it; one that
     // hangs gets five seconds, then a plain shell and the usual places.
-    const where = 'echo "home=$HOME"; echo "ff=$(command -v ffmpeg)"; echo "fp=$(command -v ffprobe)"; echo "fy=$(command -v ffplay)"; echo "cl=$(command -v claude)"; echo "os=$(uname -s)"; echo "ch=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || { p=; for a in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac*/*.app/Contents/MacOS/* "/Applications/Chromium.app/Contents/MacOS/Chromium" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "$HOME"/AppData/Local/ms-playwright/chromium-*/chrome-win*/chrome.exe "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" "/c/Program Files/Google/Chrome/Application/chrome.exe" "$HOME"/AppData/Local/Google/Chrome/Application/chrome.exe "/c/Program Files/Microsoft/Edge/Application/msedge.exe" "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/AppData/Local/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell.exe; do [ -f "$a" ] && [ -x "$a" ] && p=$a; done; echo "$p"; })"; echo "pp=$(command -v pdftoppm)"; echo "pi=$(command -v pdfinfo)"'
+    const where = 'echo "home=$HOME"; echo "ff=$(command -v ffmpeg)"; echo "fp=$(command -v ffprobe)"; echo "fy=$(command -v ffplay)"; echo "cl=$(command -v claude)"; echo "os=$(uname -s)"; echo "ch=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || command -v microsoft-edge || command -v microsoft-edge-stable || { p=; for a in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac*/*.app/Contents/MacOS/* "/Applications/Chromium.app/Contents/MacOS/Chromium" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "$HOME"/AppData/Local/ms-playwright/chromium-*/chrome-win*/chrome.exe "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" "/c/Program Files/Google/Chrome/Application/chrome.exe" "$HOME"/AppData/Local/Google/Chrome/Application/chrome.exe "/c/Program Files/Microsoft/Edge/Application/msedge.exe" "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/AppData/Local/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell.exe; do [ -f "$a" ] && [ -x "$a" ] && p=$a; done; echo "$p"; })"; echo "pp=$(command -v pdftoppm)"; echo "pi=$(command -v pdfinfo)"'
     const run = (flag: string) => tryRun(['sh', flag, where], { timeoutMs: 5000 })
     const login = await run('-lc')
     const env = (login?.stdout.includes('os=') ? login : await run('-c')) ?? { stdout: '', stderr: '', exitCode: 1 }
@@ -5754,7 +5756,9 @@ export function setUp($: EngineInterface): Promise<void> {
     // for Testing 1234 never wrote one on macOS and hung. It opens no window,
     // so Open page uses the default browser. With none, the install notice
     // shows instead of a failed render.
-    state.chrome = got('ch')
+    // SHOW_YOUR_WORK_BROWSER names another Chromium-based browser, by full path.
+    const chosen = ((await Promise.resolve().then(() => $.env.get('SHOW_YOUR_WORK_BROWSER')).catch(() => '')) ?? '').trim().replace(/^~(?=\/)/, state.home)
+    state.chrome = chosen && (await exists($, chosen)) ? chosen : got('ch')
     state.pdftoppm = got('pp') || (state.isMac ? '/opt/homebrew/bin/pdftoppm' : '')
     state.pdfinfo = got('pi') || (state.isMac ? '/opt/homebrew/bin/pdfinfo' : '')
     state.hasVideoTools = false

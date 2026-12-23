@@ -32,7 +32,7 @@ export function layoutOf(room: Room): Layout {
   // The window's border and padding; a pane has no row border of its own.
   const inner = room.columns - (room.isPane ? 6 : 10)
   const space = inner - (isWide ? SIDE + 3 : 0)
-  // Picture size (settings): Large is Standard times SIZE_STEP, every limit
+  // Picture size (settings): Large is Medium times SIZE_STEP, every limit
   // scaled by the same fixed factor, so a picture's size stays predictable.
   const step = sizeStep()
   const maxCols = Math.max(1, Math.max(Math.min(space, 24), Math.min(space, Math.round((room.isPane ? 220 : 120) * step))))
@@ -52,7 +52,7 @@ export const drawBox = (width: number, height: number, layout: Layout, px: Cell 
 // boxes are whole rows, so a wide picture sized by width alone falls short.
 // Large (Picture size) scales every size limit by this one factor.
 export const SIZE_STEP = 1.5
-export const sizeStep = () => (settings.standard_size ? 1 : SIZE_STEP)
+export const sizeStep = () => (settings.large_size ? SIZE_STEP : 1)
 // The Herdr app reports no cell size, so this fallback is the width every
 // frame is cut at. 1600 px takes about a second to land there and the clip
 // blinks black between frames. 960 is still sharp in the box and arrives in time.

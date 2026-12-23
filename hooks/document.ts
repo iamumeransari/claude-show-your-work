@@ -201,7 +201,7 @@ export const docPrintArgv = (chrome: string, html: string, pdf: string) => [
 // How a document's preparation failed, in words the person and Claude get.
 export const docErrorOf = (why: string, name: string) => {
   if (why === 'poppler') return { kind: 'other' as const, message: `documents need poppler's pdftoppm and pdfinfo, which aren't installed. Install them (for example \`sudo apt install poppler-utils\` or \`brew install poppler\`), restart Claude Code, then show ${name} again.` }
-  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, restart Claude Code, then show ${name} again.` }
+  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, or set SHOW_YOUR_WORK_BROWSER to the full path of another Chromium-based browser, restart Claude Code, then show ${name} again.` }
   if (why === 'pages') return { kind: 'other' as const, message: `${name} has more than ${DOC_MAX_PAGES} pages, more than the player shows. Show a shorter extract of it instead.` }
   if (why === 'mermaid') return { kind: 'other' as const, message: `${name} has a Mermaid diagram that could not be drawn, so the document was not shown. Fix the diagram's syntax and show it again.` }
   return { kind: 'other' as const, message: `${name} couldn't be read as a document: ${why}` }
@@ -228,7 +228,7 @@ import { exists, identityOf, isGone, keyOf, pngSize } from './media'
 // The rendered page's look. Bump this when documentHtml's output changes:
 // the cache folder's name carries it, so every file re-renders once with the
 // new look while the old folders wait for the week-old cleanup.
-const DOC_STYLE = 'v3'
+const DOC_STYLE = 'v4'
 
 function mermaidAsset($: EngineInterface) { return `${$.plugin.root}/assets/vendor/mermaid.min.js` }
 

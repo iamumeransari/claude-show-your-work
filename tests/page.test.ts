@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import { setUp } from '../hooks/setup'
 import { state } from '../hooks/state'
 
 import { htmlArgv, htmlOpenArgv, isPage, noticeOf, renderPage } from '../hooks/media'
@@ -84,4 +85,22 @@ test('a Mac with no Chrome draws the page with its own WebKit', async () => {
   } } } as any
   const png = await renderPage(mac, '/tmp/x/report.html', 'ab12cd')
   expect(runs.find(argv => argv[0] === 'osascript')).toStrictEqual(['osascript', '-l', 'JavaScript', '/plugin/assets/webkit.js', 'png', '/tmp/x/report.html', png])
+})
+
+test('SHOW_YOUR_WORK_BROWSER picks the browser, and a path with nothing there is passed over', async () => {
+  const found = async (chosen: string) => {
+    state.setup = null
+    const machine = {
+      session: { cwd: async () => '/tmp', version: async () => ({ version: '2.1.300' }) },
+      env: { get: async (name: string) => (name === 'SHOW_YOUR_WORK_BROWSER' ? chosen : undefined) },
+      fs: { stat: async (path: string) => { if (path === '/home/u/brave') return { size: 1 }; throw new Error('ENOENT') } },
+      process: { run: async (argv: readonly string[]) => ({ exitCode: 0, stdout: String(argv[2]).includes('command -v ffmpeg') ? 'home=/home/u\nos=Linux\nch=/usr/bin/chromium\n' : '', stderr: '' }) },
+    } as any
+    await setUp(machine)
+    return state.chrome
+  }
+  expect(await found('~/brave')).toBe('/home/u/brave')
+  expect(await found('/nowhere/brave')).toBe('/usr/bin/chromium')
+  expect(await found('')).toBe('/usr/bin/chromium')
+  state.setup = null
 })

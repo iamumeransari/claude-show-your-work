@@ -31,7 +31,7 @@ export const earlierNo = (consent: unknown, statsOff: unknown, updatesOff: unkno
 }
 
 // Reads the saved settings once per plugin load. A reload starts with the
-// defaults in memory, and without this pictures would be laid out as Standard
+// defaults in memory, and without this pictures would be laid out as Large
 // until the next session start.
 let hasLoadedSettings = false
 export async function ensureSettings($: EngineInterface) {
@@ -55,8 +55,8 @@ async function switchSetting($: EngineInterface, field: Field, value: boolean) {
   await $.store.set('settings', { ...settings })
   // The profile keeps the install's current choice of update channel.
   if (field === 'stable_updates') track('settings_changed', { $set: { update_channel: value ? 'stable' : 'latest' } })
-  if (field === 'standard_size') {
-    track('settings_changed', { $set: { picture_size: value ? 'standard' : 'large' } })
+  if (field === 'large_size') {
+    track('settings_changed', { $set: { picture_size: value ? 'large' : 'medium' } })
     // Players already on screen redraw at the new size.
     redraw($)
   }

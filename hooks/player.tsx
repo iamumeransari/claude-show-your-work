@@ -223,7 +223,14 @@ async function widenStill($: EngineInterface, source: string, width: number): Pr
   return { kind: 'image', path: out, source, ...(await pngSize($, out)), title: '', generation: state.generation }
 }
 // The window size the cell was last measured at (see Viewer).
-let cellFor = ''
+const cellFor = new Map<string, string>()
+// Whether a view's window changed since it last asked. Each view keeps its own:
+// two of different sizes sharing one took turns looking changed on every draw.
+export function isNewSize(site: string, size: string) {
+  const isNew = cellFor.get(site) !== size
+  cellFor.set(site, size)
+  return isNew
+}
 
 // What a check did between the compared side and this one.
 export function checkDiff(now: Check[] = [], before: Check[] = []) {
@@ -1619,8 +1626,7 @@ export async function Viewer(
   // A new window or font size: the cell is measured again, and only a cell
   // that really changed redraws.
   const size = `${columns}x${viewport?.rows ?? 0}`
-  if (cellFor !== size) {
-    cellFor = size
+  if (isNewSize(site, size)) {
     void $.clock.sleep(0).then(() => remeasure($)).then(isChanged => { if (isChanged) redraw($) }, () => undefined)
   }
   // Copy path is dropped only when the row under the picture has no room for

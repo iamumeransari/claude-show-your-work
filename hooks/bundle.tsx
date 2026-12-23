@@ -123,18 +123,18 @@ export function cellOf(stdout: string, scale = 1): Cell | null {
   return { width: (x / columns) * unit, height: (y / rows) * unit }
 }
 const SCALE_SH = `osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor'`
+// Slow to ask (0.1 s), and only a cell that may be in points needs it.
+const screenScale = async ($: EngineInterface) => Number((await runTool($, ['sh', '-c', SCALE_SH]).catch(() => null))?.stdout.trim()) || 1
 export async function measureCells($: EngineInterface) {
-  const [r, s] = await Promise.all([
-    runTool($, ['sh', '-c', CELL_SH]).catch(() => null),
-    state.isMac ? runTool($, ['sh', '-c', SCALE_SH]).catch(() => null) : null,
-  ])
+  const r = await runTool($, ['sh', '-c', CELL_SH]).catch(() => null)
   // A measure Claude Code cancelled (a newer draw replaced the one that asked,
   // as happens many times while a window edge is dragged) says nothing about
   // the terminal: the last size stands. Dropping it fell back to guessed 2:1
   // cells, a picture of the wrong shape until the next resize.
   if (!r) return void event('measure', { state: 'cancelled', kept: state.cell && `${state.cell.width.toFixed(2)}x${state.cell.height.toFixed(2)}` })
-  const scale = Number(s?.stdout.trim()) || 1
-  state.cell = (r.exitCode === 0 ? cellOf(r.stdout, scale) : null) ?? state.cellGiven
+  const asRead = r.exitCode === 0 ? cellOf(r.stdout) : null
+  const scale = state.isMac && asRead && asRead.width < POINT_CELL ? await screenScale($) : 1
+  state.cell = (asRead && cellOf(r.stdout, scale)) ?? state.cellGiven
   const [rows, columns] = (r.exitCode === 0 ? r.stdout : '').trim().split(/\s+/).map(Number)
   state.termSize = rows && columns ? { columns, rows } : null
   event('measure', { state: 'measured', tty: r.stdout.trim(), scale, cell: state.cell && `${state.cell.width.toFixed(2)}x${state.cell.height.toFixed(2)}` })
@@ -442,11 +442,14 @@ export async function findPasted($: EngineInterface, name: string): Promise<stri
 }
 
 export async function pngSize($: EngineInterface, png: string) {
-  if (!state.isMac) {
-    const d = pngDims(String((await $.fs.read(png, { as: 'bytes' }) as unknown as { base64: string }).base64 ?? ''))
-    if (!d || !d.width || !d.height) throw new Error(`not an image: ${png}`)
-    return d
+  // Its first bytes hold the size: no program to start, no whole file to read.
+  const sized = async (length?: number) => {
+    const { base64 } = await $.fs.read(png, length ? { as: 'bytes', length } : { as: 'bytes' }) as unknown as { base64?: string }
+    return pngDims(String(base64 ?? ''))
   }
+  const d = await sized(33).catch(() => null) ?? (state.isMac ? null : await sized())
+  if (d?.width && d.height) return d
+  if (!state.isMac) throw new Error(`not an image: ${png}`)
   const dims = await runTool($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', png])
   const width = Number(/pixelWidth:\s*(\d+)/.exec(dims.stdout)?.[1] ?? 0)
   const height = Number(/pixelHeight:\s*(\d+)/.exec(dims.stdout)?.[1] ?? 0)
@@ -2807,7 +2810,14 @@ async function widenStill($: EngineInterface, source: string, width: number): Pr
   return { kind: 'image', path: out, source, ...(await pngSize($, out)), title: '', generation: state.generation }
 }
 // The window size the cell was last measured at (see Viewer).
-let cellFor = ''
+const cellFor = new Map<string, string>()
+// Whether a view's window changed since it last asked. Each view keeps its own:
+// two of different sizes sharing one took turns looking changed on every draw.
+export function isNewSize(site: string, size: string) {
+  const isNew = cellFor.get(site) !== size
+  cellFor.set(site, size)
+  return isNew
+}
 
 // What a check did between the compared side and this one.
 export function checkDiff(now: Check[] = [], before: Check[] = []) {
@@ -4203,8 +4213,7 @@ export async function Viewer(
   // A new window or font size: the cell is measured again, and only a cell
   // that really changed redraws.
   const size = `${columns}x${viewport?.rows ?? 0}`
-  if (cellFor !== size) {
-    cellFor = size
+  if (isNewSize(site, size)) {
     void $.clock.sleep(0).then(() => remeasure($)).then(isChanged => { if (isChanged) redraw($) }, () => undefined)
   }
   // Copy path is dropped only when the row under the picture has no room for

@@ -133,11 +133,14 @@ export async function findPasted($: EngineInterface, name: string): Promise<stri
 }
 
 export async function pngSize($: EngineInterface, png: string) {
-  if (!state.isMac) {
-    const d = pngDims(String((await $.fs.read(png, { as: 'bytes' }) as unknown as { base64: string }).base64 ?? ''))
-    if (!d || !d.width || !d.height) throw new Error(`not an image: ${png}`)
-    return d
+  // Its first bytes hold the size: no program to start, no whole file to read.
+  const sized = async (length?: number) => {
+    const { base64 } = await $.fs.read(png, length ? { as: 'bytes', length } : { as: 'bytes' }) as unknown as { base64?: string }
+    return pngDims(String(base64 ?? ''))
   }
+  const d = await sized(33).catch(() => null) ?? (state.isMac ? null : await sized())
+  if (d?.width && d.height) return d
+  if (!state.isMac) throw new Error(`not an image: ${png}`)
   const dims = await runTool($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', png])
   const width = Number(/pixelWidth:\s*(\d+)/.exec(dims.stdout)?.[1] ?? 0)
   const height = Number(/pixelHeight:\s*(\d+)/.exec(dims.stdout)?.[1] ?? 0)

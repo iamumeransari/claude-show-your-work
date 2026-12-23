@@ -222,6 +222,7 @@ export const domHasError = (dom: string) => dom.includes('data-syw-document="err
 
 // ── Preparing a document ──────────────────────────────────────────────────
 
+import { canRender, pagePdfArgv } from './engine'
 import { exists, identityOf, isGone, keyOf, pngSize } from './media'
 
 // The rendered page's look. Bump this when documentHtml's output changes:
@@ -241,7 +242,7 @@ export async function prepareDocument($: EngineInterface, real: string, title: s
   const name = real.split('/').pop() || real
   if (!(await exists($, state.pdftoppm)) || !(await exists($, state.pdfinfo))) throw new Error(docErrorOf('poppler', name).message)
   const printed = isPrinted(real)
-  if (printed && !state.chrome) throw new Error(docErrorOf('chrome', name).message)
+  if (printed && !canRender()) throw new Error(docErrorOf('chrome', name).message)
 
   const id = ((await identityOf($, originOf ?? real).catch(() => undefined) ?? keyOf(originOf ?? real)).slice(0, 10))
   const dir = `${state.TMP}/d-${DOC_STYLE}-${id}`
@@ -270,7 +271,7 @@ export async function prepareDocument($: EngineInterface, real: string, title: s
       const partHtml = `${dir}.${attempt}.html`
       const partPdf = `${dir}.${attempt}.part.pdf`
       await $.fs.write(partHtml, documentHtml(text, title, base, mermaidAsset($), /\.(mmd|mermaid)$/i.test(real)))
-      const print = await runTool($, docPrintArgv(state.chrome, partHtml, partPdf), { timeoutMs: DOC_TIMEOUT_MS })
+      const print = await runTool($, pagePdfArgv($, partHtml, partPdf), { timeoutMs: DOC_TIMEOUT_MS })
       await runTool($, ['rm', '-rf', '--', `${partPdf}.profile`]).catch(() => undefined)
       if (print.exitCode !== 0) throw new Error(docErrorOf(`the browser could not print it (${print.stderr.trim().slice(0, 120)})`, name).message)
       if (domHasError(print.stdout) || !domIsReady(print.stdout)) throw new Error(docErrorOf('mermaid', name).message)

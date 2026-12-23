@@ -4,6 +4,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { Check, Frames, Shown } from '../types'
 
+import { canRender, pagePngArgv } from './engine'
 import { fileUrl, runTool, state } from './state'
 import { frameWidth, PX_MAX, SIDEBAR, unmeasuredWidth } from './layout'
 import { debug } from './diagnostics'
@@ -211,13 +212,13 @@ export const htmlArgv = (chrome: string, page: string, png: string) => [
   '--virtual-time-budget=1000', `--screenshot=${png}`, fileUrl(page),
 ]
 export async function renderPage($: EngineInterface, page: string, key: string): Promise<string> {
-  if (!state.chrome) throw new Error('pages need Chrome or Chromium')
+  if (!canRender()) throw new Error('pages need Chrome or Chromium')
   const folder = await runTool($, ['mktemp', '-d', `${state.TMP}/page-XXXXXX`])
   const dir = folder.stdout.trim()
   if (folder.exitCode !== 0 || !dir.startsWith(`${state.TMP}/page-`)) throw new Error("the page couldn't be rendered: could not create its temporary folder")
   const png = `${dir}/page-${key}.png`
   try {
-    const result = await runTool($, htmlArgv(state.chrome, page, png), { timeoutMs: 20000 })
+    const result = await runTool($, pagePngArgv($, page, png), { timeoutMs: 20000 })
     if (result.exitCode !== 0 || !(await exists($, png))) throw new Error("the page couldn't be rendered by Chrome or Chromium")
     return png
   } finally {

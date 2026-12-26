@@ -22,7 +22,7 @@ Run these two commands in Claude Code:
 /plugin install show-your-work@iamumeransari
 ```
 
-It supports Ghostty and kitty, on macOS and Linux, with Claude Code 2.1.286 or later. Videos and audio also need ffmpeg: install it with your package manager (`brew install ffmpeg` on macOS), or ask Claude to install it. HTML pages and Markdown need Chrome, Chromium or Playwright's browser on Linux; macOS draws them itself when none is installed. To use another Chromium-based browser, set `SHOW_YOUR_WORK_BROWSER` to its full path. PDFs need poppler (`brew install poppler`).
+It supports Ghostty and kitty, on macOS and Linux, with Claude Code 2.1.286 or later. Videos and audio also need ffmpeg: install it with your package manager (`brew install ffmpeg` on macOS), or ask Claude to install it. HTML pages and Markdown need Chrome, Chromium or Playwright's browser on Linux; macOS draws them itself when none is installed. To use another Chromium-based browser, set `SHOW_YOUR_WORK_BROWSER` to its full path. Brave on macOS doesn't work this way; leave it unset there and macOS draws the page. PDFs need poppler (`brew install poppler`).
 
 When the install finishes, a short onboarding shows you around. Run `/show-your-work` at any time to change your settings.
 

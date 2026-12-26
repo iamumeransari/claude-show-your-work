@@ -1,4 +1,5 @@
 import { expect, test } from 'claude-code/testing'
+import { setUp } from '../hooks/setup'
 import { state } from '../hooks/state'
 
 import { htmlArgv, htmlOpenArgv, isPage, noticeOf, renderPage } from '../hooks/media'
@@ -59,6 +60,7 @@ test('a page renders to a PNG, and a Chrome that fails says so', async () => {
 
 test('with no Chrome there is a plain prompt to install one', async () => {
   state.chrome = ''
+  state.isMac = false
   const failing = { process: { run: async () => ({ exitCode: 1, stdout: '', stderr: '' }) } } as unknown as Parameters<typeof renderPage>[0]
   await expect(renderPage(failing, '/tmp/x/report.html', 'ab12cd')).rejects.toThrow('pages need Chrome or Chromium')
   const n = noticeOf(new Error('pages need Chrome or Chromium'), '/tmp/x/report.html', '/home/u')
@@ -71,4 +73,34 @@ test('a page that cannot be rendered falls back to a screenshot shown with show_
     expect(n.message).toContain('Playwright')
     expect(n.message).toContain('show_image')
   }
+})
+
+test('a Mac with no Chrome draws the page with its own WebKit', async () => {
+  state.chrome = ''
+  state.isMac = true
+  const runs: (readonly string[])[] = []
+  const mac = { plugin: { root: '/plugin' }, fs: { stat: async () => ({ size: 123 }) }, process: { run: async (argv: readonly string[]) => {
+    runs.push(argv)
+    return { exitCode: 0, stdout: argv[0] === 'mktemp' ? `${state.TMP}/page-ab12` : '', stderr: '' }
+  } } } as any
+  const png = await renderPage(mac, '/tmp/x/report.html', 'ab12cd')
+  expect(runs.find(argv => argv[0] === 'osascript')).toStrictEqual(['osascript', '-l', 'JavaScript', '/plugin/assets/webkit.js', 'png', '/tmp/x/report.html', png])
+})
+
+test('SHOW_YOUR_WORK_BROWSER picks the browser, and a path with nothing there is passed over', async () => {
+  const found = async (chosen: string) => {
+    state.setup = null
+    const machine = {
+      session: { cwd: async () => '/tmp', version: async () => ({ version: '2.1.300' }) },
+      env: { get: async (name: string) => (name === 'SHOW_YOUR_WORK_BROWSER' ? chosen : undefined) },
+      fs: { stat: async (path: string) => { if (path === '/home/u/brave') return { size: 1 }; throw new Error('ENOENT') } },
+      process: { run: async (argv: readonly string[]) => ({ exitCode: 0, stdout: String(argv[2]).includes('command -v ffmpeg') ? 'home=/home/u\nos=Linux\nch=/usr/bin/chromium\n' : '', stderr: '' }) },
+    } as any
+    await setUp(machine)
+    return state.chrome
+  }
+  expect(await found('~/brave')).toBe('/home/u/brave')
+  expect(await found('/nowhere/brave')).toBe('/usr/bin/chromium')
+  expect(await found('')).toBe('/usr/bin/chromium')
+  state.setup = null
 })

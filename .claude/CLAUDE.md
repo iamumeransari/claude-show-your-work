@@ -7,6 +7,8 @@ A Claude Code plugin that draws pictures and videos in the chat, in Ghostty and 
 - `state.ts`: what more than one module reads or changes
 - `setup.ts`: temp folder, ffmpeg and the terminal, found at session start
 - `layout.ts`: sizing, and fitting text to a width
+- `parts.ts` and `tall.ts`: where a tall page is cut, and its parts and several screens in one window
+- `engine.ts`: which browser draws HTML pages and documents: Chrome, or macOS's WebKit (`assets/webkit.js`)
 - `media.ts`: preparing pictures and videos, frames, the side-by-side clip, the frame cache
 - `history.ts`: version history and the shown item behind a result's marker
 - `player.tsx`: playback and the player's components
@@ -22,7 +24,7 @@ Before changing an area, read its notes in `docs/technical/`:
 
 - `architecture.md`: the modules, and a tool call traced from Claude to the terminal
 - `plugin-loader-and-hooks.md`: what the hooks loader rejects, and engine behaviour that isn't obvious
-- `showing-images.md`: how pictures reach the screen, how Claude Code's `Image` draws, sizing, Picture size (Standard/Large, and why not full window), the terminal's limits, ssh and background sessions
+- `showing-images.md`: how pictures reach the screen, how Claude Code's `Image` draws, sizing, Picture size (Large/Medium, and why not full window), the terminal's limits, ssh and background sessions
 - `playing-video.md`: how videos become frames, chunks, the 256-colour palette
 - `cache-and-version-history.md`: temp folder, version history, size caps, cleanup
 - `updates-and-onboarding.md`: update channels and checks, settings, welcome and tour, releasing

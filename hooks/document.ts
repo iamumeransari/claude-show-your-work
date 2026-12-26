@@ -31,12 +31,17 @@ const imageSrc = (src: string) =>
   /^data:image\/(png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i.test(src) || /^https?:\/\//i.test(src) || !/^[a-z][a-z0-9+.-]*:/i.test(src) || /^[A-Za-z]:[\\/]/.test(src)
 
 const inline = (raw: string, refs: Map<string, string> = new Map()) => {
-  let t = escapeText(raw)
-  t = t.replace(/`([^`]+)`/g, '<code>$1</code>')
+  // Finished tags are put aside, so no later rule reads or cuts into one.
+  const tags: string[] = []
+  const aside = (tag: string) => `\uE000${tags.push(tag) - 1}\uE001`
+  const isAside = /\uE000\d+\uE001/g
+  const bare = (text: string) => text.replace(isAside, '').replace(/[\uE000\uE001]/g, '')
+  let t = escapeText(bare(raw))
+  t = t.replace(/`([^`]+)`/g, (_m, code: string) => aside(`<code>${code}</code>`))
   // Images go first, so a link never takes the brackets of one. ![alt](src),
   // ![alt][ref] and ![alt] with [ref]: src defined anywhere in the document.
   const img = (alt: string, src: string | undefined) =>
-    src && imageSrc(src) ? `<img src="${src.replace(/\s/g, '')}" alt="${alt}">` : alt
+    src && imageSrc(src) ? aside(`<img src="${bare(src.replace(/\s/g, ''))}" alt="${bare(alt)}">`) : alt
   t = t.replace(/!\[([^\]]*)\]\(\s*(?:&lt;)?([^)\s]+?)(?:&gt;)?(?:\s+&quot;[^)]*&quot;)?\s*\)/g, (_m, alt: string, src: string) => img(alt, src))
   t = t.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (_m, alt: string, ref: string) => img(alt, refs.get((ref || alt).toLowerCase())))
   t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
@@ -44,8 +49,8 @@ const inline = (raw: string, refs: Map<string, string> = new Map()) => {
   // A link's target is a page or a file only: anything with a scheme another
   // than http(s), and any scheme a browser might act on, is refused.
   t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, href: string) =>
-    /^https?:\/\//i.test(href) ? `<a href="${href}">${label}</a>` : label)
-  return t
+    /^https?:\/\//i.test(href) ? `${aside(`<a href="${bare(href).replace(/<[^>]*>/g, '')}">`)}${label}</a>` : label)
+  return t.replace(isAside, at => tags[Number(at.slice(1, -1))]!)
 }
 
 export function markdownBody(text: string): string {
@@ -196,7 +201,7 @@ export const docPrintArgv = (chrome: string, html: string, pdf: string) => [
 // How a document's preparation failed, in words the person and Claude get.
 export const docErrorOf = (why: string, name: string) => {
   if (why === 'poppler') return { kind: 'other' as const, message: `documents need poppler's pdftoppm and pdfinfo, which aren't installed. Install them (for example \`sudo apt install poppler-utils\` or \`brew install poppler\`), restart Claude Code, then show ${name} again.` }
-  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, restart Claude Code, then show ${name} again.` }
+  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, or set SHOW_YOUR_WORK_BROWSER to the full path of another Chromium-based browser, restart Claude Code, then show ${name} again.` }
   if (why === 'pages') return { kind: 'other' as const, message: `${name} has more than ${DOC_MAX_PAGES} pages, more than the player shows. Show a shorter extract of it instead.` }
   if (why === 'mermaid') return { kind: 'other' as const, message: `${name} has a Mermaid diagram that could not be drawn, so the document was not shown. Fix the diagram's syntax and show it again.` }
   return { kind: 'other' as const, message: `${name} couldn't be read as a document: ${why}` }
@@ -217,12 +222,13 @@ export const domHasError = (dom: string) => dom.includes('data-syw-document="err
 
 // ── Preparing a document ──────────────────────────────────────────────────
 
+import { canRender, pagePdfArgv } from './engine'
 import { exists, identityOf, isGone, keyOf, pngSize } from './media'
 
 // The rendered page's look. Bump this when documentHtml's output changes:
 // the cache folder's name carries it, so every file re-renders once with the
 // new look while the old folders wait for the week-old cleanup.
-const DOC_STYLE = 'v3'
+const DOC_STYLE = 'v4'
 
 function mermaidAsset($: EngineInterface) { return `${$.plugin.root}/assets/vendor/mermaid.min.js` }
 
@@ -236,7 +242,7 @@ export async function prepareDocument($: EngineInterface, real: string, title: s
   const name = real.split('/').pop() || real
   if (!(await exists($, state.pdftoppm)) || !(await exists($, state.pdfinfo))) throw new Error(docErrorOf('poppler', name).message)
   const printed = isPrinted(real)
-  if (printed && !state.chrome) throw new Error(docErrorOf('chrome', name).message)
+  if (printed && !canRender()) throw new Error(docErrorOf('chrome', name).message)
 
   const id = ((await identityOf($, originOf ?? real).catch(() => undefined) ?? keyOf(originOf ?? real)).slice(0, 10))
   const dir = `${state.TMP}/d-${DOC_STYLE}-${id}`
@@ -265,7 +271,7 @@ export async function prepareDocument($: EngineInterface, real: string, title: s
       const partHtml = `${dir}.${attempt}.html`
       const partPdf = `${dir}.${attempt}.part.pdf`
       await $.fs.write(partHtml, documentHtml(text, title, base, mermaidAsset($), /\.(mmd|mermaid)$/i.test(real)))
-      const print = await runTool($, docPrintArgv(state.chrome, partHtml, partPdf), { timeoutMs: DOC_TIMEOUT_MS })
+      const print = await runTool($, pagePdfArgv($, partHtml, partPdf), { timeoutMs: DOC_TIMEOUT_MS })
       await runTool($, ['rm', '-rf', '--', `${partPdf}.profile`]).catch(() => undefined)
       if (print.exitCode !== 0) throw new Error(docErrorOf(`the browser could not print it (${print.stderr.trim().slice(0, 120)})`, name).message)
       if (domHasError(print.stdout) || !domIsReady(print.stdout)) throw new Error(docErrorOf('mermaid', name).message)

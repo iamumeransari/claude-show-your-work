@@ -32,7 +32,7 @@ export function layoutOf(room: Room): Layout {
   // The window's border and padding; a pane has no row border of its own.
   const inner = room.columns - (room.isPane ? 6 : 10)
   const space = inner - (isWide ? SIDE + 3 : 0)
-  // Picture size (settings): Large is Standard times SIZE_STEP, every limit
+  // Picture size (settings): Large is Medium times SIZE_STEP, every limit
   // scaled by the same fixed factor, so a picture's size stays predictable.
   const step = sizeStep()
   const maxCols = Math.max(1, Math.max(Math.min(space, 24), Math.min(space, Math.round((room.isPane ? 220 : 120) * step))))
@@ -52,7 +52,7 @@ export const drawBox = (width: number, height: number, layout: Layout, px: Cell 
 // boxes are whole rows, so a wide picture sized by width alone falls short.
 // Large (Picture size) scales every size limit by this one factor.
 export const SIZE_STEP = 1.5
-export const sizeStep = () => (settings.standard_size ? 1 : SIZE_STEP)
+export const sizeStep = () => (settings.large_size ? SIZE_STEP : 1)
 // The Herdr app reports no cell size, so this fallback is the width every
 // frame is cut at. 1600 px takes about a second to land there and the clip
 // blinks black between frames. 960 is still sharp in the box and arrives in time.
@@ -118,18 +118,18 @@ export function cellOf(stdout: string, scale = 1): Cell | null {
   return { width: (x / columns) * unit, height: (y / rows) * unit }
 }
 const SCALE_SH = `osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor'`
+// Slow to ask (0.1 s), and only a cell that may be in points needs it.
+const screenScale = async ($: EngineInterface) => Number((await runTool($, ['sh', '-c', SCALE_SH]).catch(() => null))?.stdout.trim()) || 1
 export async function measureCells($: EngineInterface) {
-  const [r, s] = await Promise.all([
-    runTool($, ['sh', '-c', CELL_SH]).catch(() => null),
-    state.isMac ? runTool($, ['sh', '-c', SCALE_SH]).catch(() => null) : null,
-  ])
+  const r = await runTool($, ['sh', '-c', CELL_SH]).catch(() => null)
   // A measure Claude Code cancelled (a newer draw replaced the one that asked,
   // as happens many times while a window edge is dragged) says nothing about
   // the terminal: the last size stands. Dropping it fell back to guessed 2:1
   // cells, a picture of the wrong shape until the next resize.
   if (!r) return void event('measure', { state: 'cancelled', kept: state.cell && `${state.cell.width.toFixed(2)}x${state.cell.height.toFixed(2)}` })
-  const scale = Number(s?.stdout.trim()) || 1
-  state.cell = (r.exitCode === 0 ? cellOf(r.stdout, scale) : null) ?? state.cellGiven
+  const asRead = r.exitCode === 0 ? cellOf(r.stdout) : null
+  const scale = state.isMac && asRead && asRead.width < POINT_CELL ? await screenScale($) : 1
+  state.cell = (asRead && cellOf(r.stdout, scale)) ?? state.cellGiven
   const [rows, columns] = (r.exitCode === 0 ? r.stdout : '').trim().split(/\s+/).map(Number)
   state.termSize = rows && columns ? { columns, rows } : null
   event('measure', { state: 'measured', tty: r.stdout.trim(), scale, cell: state.cell && `${state.cell.width.toFixed(2)}x${state.cell.height.toFixed(2)}` })

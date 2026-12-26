@@ -2,7 +2,7 @@
 // run `node tools/bundle.mjs`; this file is what hooks.json loads.
 
 import type { EngineInterface, HookStream, ProcessSpawnChunk, ProcessSpawnResult, Register, Timer } from 'claude-code'
-import type { Check, Frames, KeyChange, Overlay, Shown, Summary } from '../types'
+import type { Check, Cut, Frames, KeyChange, Overlay, Part, Shown, Split, Summary } from '../types'
 import { atom, read, update } from 'claude-code'
 
 // ── layout.ts ─────────────────────────────────────────────────────────────
@@ -37,7 +37,7 @@ export function layoutOf(room: Room): Layout {
   // The window's border and padding; a pane has no row border of its own.
   const inner = room.columns - (room.isPane ? 6 : 10)
   const space = inner - (isWide ? SIDE + 3 : 0)
-  // Picture size (settings): Large is Standard times SIZE_STEP, every limit
+  // Picture size (settings): Large is Medium times SIZE_STEP, every limit
   // scaled by the same fixed factor, so a picture's size stays predictable.
   const step = sizeStep()
   const maxCols = Math.max(1, Math.max(Math.min(space, 24), Math.min(space, Math.round((room.isPane ? 220 : 120) * step))))
@@ -57,7 +57,7 @@ export const drawBox = (width: number, height: number, layout: Layout, px: Cell 
 // boxes are whole rows, so a wide picture sized by width alone falls short.
 // Large (Picture size) scales every size limit by this one factor.
 export const SIZE_STEP = 1.5
-export const sizeStep = () => (settings.standard_size ? 1 : SIZE_STEP)
+export const sizeStep = () => (settings.large_size ? SIZE_STEP : 1)
 // The Herdr app reports no cell size, so this fallback is the width every
 // frame is cut at. 1600 px takes about a second to land there and the clip
 // blinks black between frames. 960 is still sharp in the box and arrives in time.
@@ -123,18 +123,18 @@ export function cellOf(stdout: string, scale = 1): Cell | null {
   return { width: (x / columns) * unit, height: (y / rows) * unit }
 }
 const SCALE_SH = `osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor'`
+// Slow to ask (0.1 s), and only a cell that may be in points needs it.
+const screenScale = async ($: EngineInterface) => Number((await runTool($, ['sh', '-c', SCALE_SH]).catch(() => null))?.stdout.trim()) || 1
 export async function measureCells($: EngineInterface) {
-  const [r, s] = await Promise.all([
-    runTool($, ['sh', '-c', CELL_SH]).catch(() => null),
-    state.isMac ? runTool($, ['sh', '-c', SCALE_SH]).catch(() => null) : null,
-  ])
+  const r = await runTool($, ['sh', '-c', CELL_SH]).catch(() => null)
   // A measure Claude Code cancelled (a newer draw replaced the one that asked,
   // as happens many times while a window edge is dragged) says nothing about
   // the terminal: the last size stands. Dropping it fell back to guessed 2:1
   // cells, a picture of the wrong shape until the next resize.
   if (!r) return void event('measure', { state: 'cancelled', kept: state.cell && `${state.cell.width.toFixed(2)}x${state.cell.height.toFixed(2)}` })
-  const scale = Number(s?.stdout.trim()) || 1
-  state.cell = (r.exitCode === 0 ? cellOf(r.stdout, scale) : null) ?? state.cellGiven
+  const asRead = r.exitCode === 0 ? cellOf(r.stdout) : null
+  const scale = state.isMac && asRead && asRead.width < POINT_CELL ? await screenScale($) : 1
+  state.cell = (asRead && cellOf(r.stdout, scale)) ?? state.cellGiven
   const [rows, columns] = (r.exitCode === 0 ? r.stdout : '').trim().split(/\s+/).map(Number)
   state.termSize = rows && columns ? { columns, rows } : null
   event('measure', { state: 'measured', tty: r.stdout.trim(), scale, cell: state.cell && `${state.cell.width.toFixed(2)}x${state.cell.height.toFixed(2)}` })
@@ -311,6 +311,456 @@ export async function flush($: EngineInterface) {
   }
 }
 
+// ── document.ts ───────────────────────────────────────────────────────────
+// Documents shown as pages: a PDF rasterized a page at a time, and Markdown
+// or a Mermaid file printed to a PDF first, through the same pages. The
+// page's HTML is built here from escaped text only; the only script it runs
+// is the plugin's own pinned copy of Mermaid, offline.
+
+
+
+export const DOCUMENT = /\.(pdf|md|markdown|mmd|mermaid)$/i
+export const isDocument = (path: string) => DOCUMENT.test(path)
+export const isPrinted = (path: string) => /\.(md|markdown|mmd|mermaid)$/i.test(path)
+
+// A page's width in pixels: portrait paper fits any card, and the terminal
+// never enlarges a picture, so one size serves every window.
+export const PAGE_WIDTH = 1100
+export const DOC_TIMEOUT_MS = 30000
+export const POPPLER_TIMEOUT_MS = 60000
+export const MD_MAX_BYTES = 33_554_432
+export const DOC_MAX_PAGES = 100
+
+// ── Markdown to HTML, escaped first ───────────────────────────────────────
+
+const escapeText = (s: string) =>
+  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+// An image's source is an embedded picture, a web address or a file beside the
+// document (the page's base is the document's folder); any other scheme is refused.
+const imageSrc = (src: string) =>
+  /^data:image\/(png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i.test(src) || /^https?:\/\//i.test(src) || !/^[a-z][a-z0-9+.-]*:/i.test(src) || /^[A-Za-z]:[\\/]/.test(src)
+
+const inline = (raw: string, refs: Map<string, string> = new Map()) => {
+  // Finished tags are put aside, so no later rule reads or cuts into one.
+  const tags: string[] = []
+  const aside = (tag: string) => `\uE000${tags.push(tag) - 1}\uE001`
+  const isAside = /\uE000\d+\uE001/g
+  const bare = (text: string) => text.replace(isAside, '').replace(/[\uE000\uE001]/g, '')
+  let t = escapeText(bare(raw))
+  t = t.replace(/`([^`]+)`/g, (_m, code: string) => aside(`<code>${code}</code>`))
+  // Images go first, so a link never takes the brackets of one. ![alt](src),
+  // ![alt][ref] and ![alt] with [ref]: src defined anywhere in the document.
+  const img = (alt: string, src: string | undefined) =>
+    src && imageSrc(src) ? aside(`<img src="${bare(src.replace(/\s/g, ''))}" alt="${bare(alt)}">`) : alt
+  t = t.replace(/!\[([^\]]*)\]\(\s*(?:&lt;)?([^)\s]+?)(?:&gt;)?(?:\s+&quot;[^)]*&quot;)?\s*\)/g, (_m, alt: string, src: string) => img(alt, src))
+  t = t.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (_m, alt: string, ref: string) => img(alt, refs.get((ref || alt).toLowerCase())))
+  t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+  t = t.replace(/\*([^*]+)\*/g, '<i>$1</i>')
+  // A link's target is a page or a file only: anything with a scheme another
+  // than http(s), and any scheme a browser might act on, is refused.
+  t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, href: string) =>
+    /^https?:\/\//i.test(href) ? `${aside(`<a href="${bare(href).replace(/<[^>]*>/g, '')}">`)}${label}</a>` : label)
+  return t.replace(isAside, at => tags[Number(at.slice(1, -1))]!)
+}
+
+export function markdownBody(text: string): string {
+  return parseMarkdown(text).body
+}
+
+function parseMarkdown(text: string): { body: string; diagrams: string[] } {
+  const diagrams: string[] = []
+  // Reference definitions ([ref]: <src>, as Google Docs exports images) are
+  // gathered first and left out of the page.
+  const refs = new Map<string, string>()
+  const body = text.replace(/\r\n/g, '\n').replace(/^ {0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+"[^"\n]*")?[ \t]*$/gm, (_m, ref: string, src: string) => {
+    refs.set(ref.toLowerCase(), escapeText(src)); return ''
+  })
+
+  const out: string[] = []
+  let codeLines: string[] | null = null
+  let codeKind = ''
+  let inQuote = false
+  let list: 'ul' | 'ol' | null = null
+  let listItems: string[] = []
+  const closeList = () => { if (list) { out.push(`<${list}>${listItems.join('')}</${list}>`); list = null; listItems = [] } }
+  const cells = (row: string) => row.replace(/^\||\|$/g, '').split('|').map(c => c.trim())
+  const lines = body.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const s = lines[i]!.trim()
+    if (s.startsWith('```')) {
+      closeList()
+      if (inQuote) { out.push('</blockquote>'); inQuote = false }
+      if (codeLines !== null) {
+        if (codeKind === 'mermaid') { diagrams.push(codeLines.join('\n')); out.push(`<div class="mmd" data-i="${diagrams.length - 1}"></div>`) }
+        else out.push(`<pre><code>${codeLines.map(escapeText).join('\n')}</code></pre>`)
+        codeLines = null
+      } else { codeLines = []; codeKind = s.slice(3).trim().toLowerCase() }
+      continue
+    }
+    if (codeLines !== null) { codeLines.push(lines[i]!); continue }
+    const head = /^(#{1,6})\s+(.*)$/.exec(s)
+    if (head) { closeList(); if (inQuote) { out.push('</blockquote>'); inQuote = false } out.push(`<h${head[1]!.length}>${inline(head[2]!, refs)}</h${head[1]!.length}>`); continue }
+    // A table: a header row, a --- row, at least one body row.
+    const isRow = (l: string) => /^\|.*\|$/.test(l)
+    if (isRow(s) && /^\|[\s:|-]+\|$/.test(lines[i + 1]?.trim() ?? '') && lines[i + 2] !== undefined && isRow(lines[i + 2]!.trim())) {
+      closeList()
+      const head = cells(s)
+      const rows: string[][] = []
+      let k = i + 2
+      while (k < lines.length && isRow(lines[k]!.trim())) { rows.push(cells(lines[k]!.trim())); k++ }
+      out.push(`<table><thead><tr>${head.map(c => `<th>${inline(c, refs)}</th>`).join('')}</tr></thead><tbody>`)
+      for (const r of rows) out.push(`<tr>${r.map(c => `<td>${inline(c, refs)}</td>`).join('')}</tr>`)
+      out.push('</tbody></table>')
+      i = k - 1
+      continue
+    }
+    const li = /^[-*]\s+(.*)$/.exec(s)
+    if (li) {
+      if (inQuote) { out.push('</blockquote>'); inQuote = false }
+      if (list !== 'ul') { closeList(); list = 'ul' }
+      listItems.push(`<li>${inline(li[1]!, refs)}</li>`)
+      continue
+    }
+    const oi = /^\d+\.\s+(.*)$/.exec(s)
+    if (oi) {
+      if (inQuote) { out.push('</blockquote>'); inQuote = false }
+      if (list !== 'ol') { closeList(); list = 'ol' }
+      listItems.push(`<li>${inline(oi[1]!, refs)}</li>`)
+      continue
+    }
+    if (s.startsWith('>')) {
+      closeList()
+      if (!inQuote) { out.push('<blockquote>'); inQuote = true }
+      out.push(`${inline(s.replace(/^>\s?/, ''), refs)}<br>`)
+      continue
+    }
+    if (inQuote) { out.push('</blockquote>'); inQuote = false }
+    if (s === '---') { closeList(); out.push('<hr>'); continue }
+    if (!s) { closeList(); continue }
+    closeList()
+    out.push(`<p>${inline(s, refs)}</p>`)
+  }
+  closeList()
+  if (inQuote) out.push('</blockquote>')
+  if (codeLines !== null) out.push(`<pre><code>${codeLines.map(escapeText).join('\n')}</code></pre>`)
+  return { body: out.join('\n'), diagrams }
+}
+
+// ── The printed page ──────────────────────────────────────────────────────
+
+const scriptJson = (xs: string[]) =>
+  JSON.stringify(xs).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+
+export function documentHtml(text: string, title: string, base: string, mermaidPath: string, bare = false): string {
+  const parsed = bare ? { body: '<div class="mmd wide" data-i="0"></div>', diagrams: [text] } : parseMarkdown(text)
+  const body = parsed.body
+  const graphs = scriptJson(parsed.diagrams)
+  const fontDir = mermaidPath.replace(/[^/\\]*$/, '')
+  const doc = `<!doctype html><meta charset="utf-8"><title>${escapeText(title)}</title>
+<base href="${fileUrl(base)}">
+<style>@page{margin:22mm 24mm}
+@font-face{font-family:Nunito;font-weight:200 1000;font-display:block;src:url("${fileUrl(fontDir)}nunito-latin.woff2") format("woff2");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Nunito;font-weight:200 1000;font-display:block;src:url("${fileUrl(fontDir)}nunito-latin-ext.woff2") format("woff2");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}
+:root{--ink:#14161a;--dim:#5d6573;--line:#e4e7eb;--wash:#f4f5f7}
+html{-webkit-text-size-adjust:100%}
+body{font:16px/1.7 Nunito,-apple-system,'Segoe UI',Helvetica,sans-serif;margin:0 auto;padding:56px 72px 64px;max-width:860px;box-sizing:border-box;color:var(--ink);-webkit-font-smoothing:antialiased;${bare ? 'text-align:center' : ''}}
+@media print{body{padding:0;max-width:none;margin:0}}
+h1,h2,h3,h4{font-weight:800;line-height:1.18;letter-spacing:-.015em;margin:2em 0 .55em;break-after:avoid}
+h1{font-size:3em;line-height:1.05;letter-spacing:-.03em;margin:0 0 .45em}
+h1+p{font-size:1.2em;line-height:1.55;color:var(--dim);margin-bottom:1.6em}
+h2{font-size:1.7em}h3{font-size:1.25em}h4{font-size:1.05em}
+p{margin:.85em 0}
+ul,ol{margin:.9em 0;padding-left:1.4em}li{margin:.4em 0}
+img{display:block;max-width:100%;height:auto;border-radius:4px;border:1px solid var(--line);margin:1.6em 0;break-inside:avoid}
+pre{background:var(--wash);padding:16px 18px;border-radius:4px;font:13px/1.6 ui-monospace,'Cascadia Mono',Menlo,monospace;white-space:pre-wrap;overflow-x:auto;margin:1.4em 0}
+code{font:.88em ui-monospace,'Cascadia Mono',Menlo,monospace;background:var(--wash);border-radius:4px;padding:.12em .38em}
+pre code{background:none;padding:0;font-size:1em}
+blockquote{margin:1.6em 0;padding:.1em 0 .1em 1.1em;border-left:3px solid var(--ink);font-size:1.2em;line-height:1.5;font-weight:600}
+table{border-collapse:collapse;width:100%;margin:1.4em 0;font-variant-numeric:tabular-nums}
+th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line)}th{font-weight:800;border-bottom:1.5px solid var(--ink)}
+td:not(:first-child),th:not(:first-child){text-align:right}
+a{color:#0b57d0;text-decoration:none}a:hover{text-decoration:underline}
+hr{border:0;border-top:1px solid var(--line);margin:2.2em 0}
+.mmd{margin:1.4em 0}.mmd.wide{margin:0}.mmd svg{max-width:100%}</style>
+${body}
+<script src="${fileUrl(mermaidPath)}"></script>
+<script>mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'neutral'});
+const G=${graphs};const all=[...document.querySelectorAll('.mmd')];
+(async()=>{for(const el of all){try{el.innerHTML=(await mermaid.render('m'+el.dataset.i,G[+el.dataset.i])).svg}catch(e){el.innerHTML='<pre class="mmd-error"></pre>';el.dataset.error=String(e)}el.removeAttribute('data-i')}
+const ok=!document.querySelector('.mmd-error');document.documentElement.setAttribute('data-syw-document',ok?'ready':'error');document.title='R'+all.length+(ok?'':'E')})()</script>`
+  return doc
+}
+
+// ── The commands that make the pages ──────────────────────────────────────
+
+export const pdfInfoArgv = (pdfinfo: string, pdf: string) => [pdfinfo, pdf]
+export const pdfPageArgv = (pdftoppm: string, pdf: string, dir: string, page: number, width = PAGE_WIDTH) => [
+  pdftoppm, '-png', '-scale-to-x', String(width), '-scale-to-y', '-1',
+  '-f', String(page), '-l', String(page), '-singlefile', pdf,
+  `${dir}/p${String(page).padStart(5, '0')}`,
+]
+// The print run prints the page and returns its rendered DOM in the same
+// load, through a profile of the plugin's own: the person's profile is never
+// touched, and the readiness verdict is about the very page that printed.
+export const docPrintArgv = (chrome: string, html: string, pdf: string) => [
+  chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+  `--user-data-dir=${pdf}.profile`, '--virtual-time-budget=8000',
+  `--print-to-pdf=${pdf}`, '--no-pdf-header-footer', '--dump-dom', html,
+]
+
+// How a document's preparation failed, in words the person and Claude get.
+export const docErrorOf = (why: string, name: string) => {
+  if (why === 'poppler') return { kind: 'other' as const, message: `documents need poppler's pdftoppm and pdfinfo, which aren't installed. Install them (for example \`sudo apt install poppler-utils\` or \`brew install poppler\`), restart Claude Code, then show ${name} again.` }
+  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, or set SHOW_YOUR_WORK_BROWSER to the full path of another Chromium-based browser, restart Claude Code, then show ${name} again.` }
+  if (why === 'pages') return { kind: 'other' as const, message: `${name} has more than ${DOC_MAX_PAGES} pages, more than the player shows. Show a shorter extract of it instead.` }
+  if (why === 'mermaid') return { kind: 'other' as const, message: `${name} has a Mermaid diagram that could not be drawn, so the document was not shown. Fix the diagram's syntax and show it again.` }
+  return { kind: 'other' as const, message: `${name} couldn't be read as a document: ${why}` }
+}
+
+// Reads the page count out of pdfinfo's output.
+export function docPageCount(facts: string): number {
+  const m = /^Pages:\s+(\d+)/m.exec(facts)
+  return m ? Number(m[1]) : 0
+}
+
+// The page as text after printing. The page's own script marks the document
+// element 'ready' once every diagram holder has been drawn (or 'error' when
+// one failed); no marker means the script never ran. Reading loose text here
+// would let a person's own words fake a verdict.
+export const domIsReady = (dom: string) => dom.includes('data-syw-document="ready"')
+export const domHasError = (dom: string) => dom.includes('data-syw-document="error"')
+
+// ── Preparing a document ──────────────────────────────────────────────────
+
+
+// The rendered page's look. Bump this when documentHtml's output changes:
+// the cache folder's name carries it, so every file re-renders once with the
+// new look while the old folders wait for the week-old cleanup.
+const DOC_STYLE = 'v4'
+
+function mermaidAsset($: EngineInterface) { return `${$.plugin.root}/assets/vendor/mermaid.min.js` }
+
+// One document, prepared once per file: page one is rasterized now, the rest
+// when they are asked for (see pageAt). The printed PDF of a Markdown file is
+// built beside its pages and moved into place whole.
+let docAttempt = 0
+const docSession = Math.random().toString(36).slice(2)
+
+export async function prepareDocument($: EngineInterface, real: string, title: string, originOf?: string): Promise<Shown> {
+  const name = real.split('/').pop() || real
+  if (!(await exists($, state.pdftoppm)) || !(await exists($, state.pdfinfo))) throw new Error(docErrorOf('poppler', name).message)
+  const printed = isPrinted(real)
+  if (printed && !canRender()) throw new Error(docErrorOf('chrome', name).message)
+
+  const id = ((await identityOf($, originOf ?? real).catch(() => undefined) ?? keyOf(originOf ?? real)).slice(0, 10))
+  const dir = `${state.TMP}/d-${DOC_STYLE}-${id}`
+  const html = `${dir}.html`
+  const pdf = printed ? `${dir}.pdf` : real
+  const first = `${dir}/f00001.png`
+  // This attempt's own names: two preparations of one file never write where
+  // the other writes (the attempt map in sound.ts is the same pattern).
+  const attempt = docSession + Date.now().toString(36) + (docAttempt += 1).toString(36)
+
+  const facts = await runTool($, pdfInfoArgv(state.pdfinfo, printed ? `${pdf}` : real))
+  // A printed document has no PDF yet on its first show; the count comes after
+  // the print. A PDF file's count is known up front.
+  let count = 0
+  if (facts.exitCode === 0) count = docPageCount(facts.stdout)
+  if (!printed && (facts.exitCode !== 0 || count < 1)) throw new Error(docErrorOf('PDF is unreadable, empty or password protected', name).message)
+  if (count > DOC_MAX_PAGES) throw new Error(docErrorOf('pages', name).message)
+
+  if (await isGone($, first)) {
+    if (printed) {
+      const text = String(await $.fs.read(real).catch(() => {
+        throw new Error(docErrorOf('could not be read', name).message)
+      }))
+      if (text.length > MD_MAX_BYTES) throw new Error(docErrorOf(`is larger than the ${MD_MAX_BYTES >> 20} MiB the player prints`, name).message)
+      const base = real.slice(0, real.lastIndexOf('/'))
+      const partHtml = `${dir}.${attempt}.html`
+      const partPdf = `${dir}.${attempt}.part.pdf`
+      await $.fs.write(partHtml, documentHtml(text, title, base, mermaidAsset($), /\.(mmd|mermaid)$/i.test(real)))
+      const print = await runTool($, pagePdfArgv($, partHtml, partPdf), { timeoutMs: DOC_TIMEOUT_MS })
+      await runTool($, ['rm', '-rf', '--', `${partPdf}.profile`]).catch(() => undefined)
+      if (print.exitCode !== 0) throw new Error(docErrorOf(`the browser could not print it (${print.stderr.trim().slice(0, 120)})`, name).message)
+      if (domHasError(print.stdout) || !domIsReady(print.stdout)) throw new Error(docErrorOf('mermaid', name).message)
+      if ((await runTool($, ['mv', '-f', partPdf, pdf])).exitCode !== 0) throw new Error(docErrorOf('could not be finished', name).message)
+      if ((await runTool($, ['mv', '-f', partHtml, html])).exitCode !== 0) throw new Error(docErrorOf('could not be finished', name).message)
+      const printedFacts = await runTool($, pdfInfoArgv(state.pdfinfo, pdf))
+      const printedCount = docPageCount(printedFacts.stdout)
+      if (printedFacts.exitCode !== 0 || printedCount < 1) throw new Error(docErrorOf('was printed with no pages', name).message)
+      if (printedCount > DOC_MAX_PAGES) throw new Error(docErrorOf('pages', name).message)
+      count = printedCount
+    }
+    await runTool($, ['mkdir', '-p', dir])
+    const moved1 = await rasterPage($, pdf, dir, 1)
+    if (moved1 !== first) throw new Error(docErrorOf('poppler could not rasterize page 1', name).message)
+  }
+  const size = await pngSize($, first)
+  return {
+    kind: 'document', path: first, source: real, width: size.width, height: size.height,
+    title, generation: ++state.generation, pages: { dir, count, pdf },
+    ...(printed ? { documentOpen: html } : {}),
+  }
+}
+
+// The rendered page a document opens, refreshed using the current generator
+// even when the card itself was saved before the plugin was reloaded.
+export async function documentView($: EngineInterface, media: Shown): Promise<string | null> {
+  const source = media.origin ?? media.source
+  if (!source) return null
+  const fresh = await prepareDocument($, source, media.title)
+  return fresh.documentOpen ?? null
+}
+
+// The raster of one page, made when it is first asked for. A printed document
+// rasterizes from its own printed PDF, not from the Markdown or Mermaid file:
+// poppler cannot read those. Pages sit beside each other in the document's
+// own folder, so the week-old cleanup takes the whole document together.
+export async function docPage($: EngineInterface, media: Shown, page: number): Promise<string | null> {
+  const pages = media.pages
+  const pdf = pages?.pdf ?? media.source
+  if (!pages || !pdf) return null
+  const at = Math.max(0, Math.min(page, pages.count - 1))
+  const file = `${pages.dir}/f${String(at + 1).padStart(5, '0')}.png`
+  if (!(await exists($, file))) return await rasterPage($, pdf, pages.dir, at + 1) === file ? file : null
+  return file
+}
+
+// Renders one page to a side name and moves it into place whole: a render
+// that dies midway never leaves a half-written page behind as a cached page.
+async function rasterPage($: EngineInterface, pdf: string, dir: string, page: number): Promise<string | null> {
+  await runTool($, ['mkdir', '-p', dir]).catch(() => undefined)
+  const final = `${dir}/f${String(page).padStart(5, '0')}.png`
+  const part = `${dir}/p${String(page).padStart(5, '0')}`
+  const made = await runTool($, pdfPageArgv(state.pdftoppm, pdf, dir, page), { timeoutMs: POPPLER_TIMEOUT_MS })
+  if (made.exitCode !== 0) return null
+  if ((await runTool($, ['mv', '-f', `${part}.png`, final])).exitCode !== 0) return null
+  return (await isGone($, final)) ? null : final
+}
+
+// ── engine.ts ─────────────────────────────────────────────────────────────
+// The browser engine that draws pages: Chrome where there is one, else macOS's
+// own WebKit, so a Mac needs nothing installed.
+
+
+export const canRender = () => state.isMac || !!state.chrome
+
+export const webkitArgv = (root: string, kind: 'png' | 'pdf', page: string, out: string) => [
+  'osascript', '-l', 'JavaScript', `${root}/assets/webkit.js`, kind, page, out,
+]
+export const pagePngArgv = ($: EngineInterface, page: string, png: string) =>
+  state.chrome ? htmlArgv(state.chrome, page, png) : webkitArgv($.plugin.root, 'png', page, png)
+export const pagePdfArgv = ($: EngineInterface, page: string, pdf: string) =>
+  state.chrome ? docPrintArgv(state.chrome, page, pdf) : webkitArgv($.plugin.root, 'pdf', page, pdf)
+
+// ── parts.ts ──────────────────────────────────────────────────────────────
+export type Gap = { top: number; bottom: number; edges: number }
+
+const PHONE_WIDTHS = new Set([720, 750, 780, 786, 824, 828, 860, 1080, 1081, 1082, 1125, 1170, 1179, 1206, 1242, 1284, 1290, 1320])
+const MIN_GAP = 4
+const SAME = 2
+const EDGE = 12
+const OVERLAP = 0.06
+const STRETCH = 1.1
+
+// Widths of phone screenshots, in points and in pixels.
+const isPhone = (width: number) => width <= 500 || PHONE_WIDTHS.has(width)
+
+// The height of the screen a page this wide was taken on.
+export const screenHeight = (width: number) => Math.round(width * (isPhone(width) ? 2.17 : 0.625))
+
+// Runs of rows that are all alike, where a cut goes through no text. `edges`
+// counts colour changes along the run: a band crossing letters or a table has many.
+export function gapsOf(gray: Uint8Array, columns: number): Gap[] {
+  const rows = Math.floor(gray.length / columns)
+  const isSame = (y: number) => {
+    for (let x = 0; x < columns; x++) if (Math.abs(gray[y * columns + x]! - gray[(y - 1) * columns + x]!) > SAME) return false
+    return true
+  }
+  const edges = (y: number) => {
+    let n = 0
+    for (let x = 1; x < columns; x++) if (Math.abs(gray[y * columns + x]! - gray[y * columns + x - 1]!) > EDGE) n++
+    return n
+  }
+  const gaps: Gap[] = []
+  let top = 0
+  for (let y = 1; y <= rows; y++) {
+    if (y < rows && isSame(y)) continue
+    if (y - top >= MIN_GAP) gaps.push({ top, bottom: y, edges: edges(top) })
+    top = y
+  }
+  return gaps
+}
+
+function cleanCut(gaps: Gap[], from: number, to: number, ideal: number, screen: number): number | null {
+  let best: { y: number; cost: number } | null = null
+  for (const g of gaps) {
+    const margin = Math.min(12, Math.floor((g.bottom - g.top) / 2))
+    const low = Math.max(g.top + margin, from), high = Math.min(g.bottom - margin, to)
+    if (low > high) continue
+    const y = Math.max(low, Math.min(high, Math.round(ideal)))
+    const cost = Math.abs(y - ideal) / screen + Math.max(0, g.edges - 6) * 0.05 - Math.min(g.bottom - g.top, 40) * 0.01
+    if (!best || cost < best.cost) best = { y, cost }
+  }
+  return best?.y ?? null
+}
+
+// Where to cut a tall page, or nothing for a picture best seen whole. A page
+// with no clean band near a cut is cut anyway, its parts overlapping a little.
+export function planCuts(width: number, height: number, gaps: Gap[]): Cut[] {
+  const screen = screenHeight(width)
+  const isPage = height > width * 2.6
+  if (height <= width * (isPhone(width) ? 2.6 : 1.5)) return []
+  const cuts: Cut[] = []
+  for (let top = 0; top < height; ) {
+    const left = height - top
+    if (left <= screen * STRETCH) {
+      cuts.push({ top, bottom: height })
+      break
+    }
+    const ideal = top + left / Math.ceil(left / screen - (STRETCH - 1))
+    const clean = cleanCut(gaps, top + Math.round(screen * 0.6), top + Math.round(screen * STRETCH), ideal, screen)
+    if (clean === null && !isPage) return []
+    const bottom = clean ?? top + screen
+    cuts.push({ top, bottom })
+    top = clean ?? bottom - Math.round(screen * OVERLAP)
+  }
+  return cuts.length > 1 ? cuts : []
+}
+
+export const scaleCuts = (cuts: Cut[], from: number, to: number): Cut[] =>
+  from === to ? cuts : cuts.map(c => ({ top: Math.round((c.top * to) / from), bottom: Math.round((c.bottom * to) / from) }))
+
+export const partAtRow = (cuts: Cut[], height: number, rows: number, row: number): number => {
+  const y = ((row + 0.5) * height) / rows
+  return Math.max(0, cuts.findLastIndex(c => c.top <= y))
+}
+
+// Several screens, and the parts of each tall one, as one list to step through.
+export type Place = { screen: number; part: number }
+export const placesIn = (partCounts: number[]): Place[] =>
+  partCounts.flatMap((n, screen) => Array.from({ length: Math.max(1, n) }, (_, part) => ({ screen, part })))
+
+const blankFrom = (top: number): Gap => ({ top, bottom: Number.POSITIVE_INFINITY, edges: 0 })
+
+// Bands blank on both sides of a before and after, so one set of cuts serves both.
+export function sharedGaps(a: Gap[], b: Gap[], endOfA: number, endOfB: number): Gap[] {
+  const ours = [...a, blankFrom(endOfA)], other = [...b, blankFrom(endOfB)]
+  const both: Gap[] = []
+  for (const g of ours)
+    for (const their of other) {
+      const top = Math.max(g.top, their.top), bottom = Math.min(g.bottom, their.bottom)
+      if (bottom - top >= MIN_GAP) both.push({ top, bottom, edges: Math.max(g.edges, their.edges) })
+    }
+  return both
+}
+
+export const scaleGaps = (gaps: Gap[], from: number, to: number): Gap[] =>
+  from === to ? gaps : gaps.map(g => ({ ...g, top: Math.ceil((g.top * to) / from), bottom: Math.floor((g.bottom * to) / from) }))
+
+export const isTall = (width: number, height: number) => planCuts(width, height, [blankFrom(0)]).length > 0
+
 // ── media.ts ──────────────────────────────────────────────────────────────
 // Getting pictures and videos ready to draw: conversion, frames cut a chunk
 // at a time, the side-by-side clip of two runs, and the frame cache.
@@ -442,11 +892,14 @@ export async function findPasted($: EngineInterface, name: string): Promise<stri
 }
 
 export async function pngSize($: EngineInterface, png: string) {
-  if (!state.isMac) {
-    const d = pngDims(String((await $.fs.read(png, { as: 'bytes' }) as unknown as { base64: string }).base64 ?? ''))
-    if (!d || !d.width || !d.height) throw new Error(`not an image: ${png}`)
-    return d
+  // Its first bytes hold the size: no program to start, no whole file to read.
+  const sized = async (length?: number) => {
+    const { base64 } = await $.fs.read(png, length ? { as: 'bytes', length } : { as: 'bytes' }) as unknown as { base64?: string }
+    return pngDims(String(base64 ?? ''))
   }
+  const d = await sized(33).catch(() => null) ?? (state.isMac ? null : await sized())
+  if (d?.width && d.height) return d
+  if (!state.isMac) throw new Error(`not an image: ${png}`)
   const dims = await runTool($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', png])
   const width = Number(/pixelWidth:\s*(\d+)/.exec(dims.stdout)?.[1] ?? 0)
   const height = Number(/pixelHeight:\s*(\d+)/.exec(dims.stdout)?.[1] ?? 0)
@@ -517,13 +970,13 @@ export const htmlArgv = (chrome: string, page: string, png: string) => [
   '--virtual-time-budget=1000', `--screenshot=${png}`, fileUrl(page),
 ]
 export async function renderPage($: EngineInterface, page: string, key: string): Promise<string> {
-  if (!state.chrome) throw new Error('pages need Chrome or Chromium')
+  if (!canRender()) throw new Error('pages need Chrome or Chromium')
   const folder = await runTool($, ['mktemp', '-d', `${state.TMP}/page-XXXXXX`])
   const dir = folder.stdout.trim()
   if (folder.exitCode !== 0 || !dir.startsWith(`${state.TMP}/page-`)) throw new Error("the page couldn't be rendered: could not create its temporary folder")
   const png = `${dir}/page-${key}.png`
   try {
-    const result = await runTool($, htmlArgv(state.chrome, page, png), { timeoutMs: 20000 })
+    const result = await runTool($, pagePngArgv($, page, png), { timeoutMs: 20000 })
     if (result.exitCode !== 0 || !(await exists($, png))) throw new Error("the page couldn't be rendered by Chrome or Chromium")
     return png
   } finally {
@@ -1622,6 +2075,7 @@ export async function prepare($: EngineInterface, raw: string, title?: string, k
   // The terminal reads the file itself, so only a picture past what any
   // screen shows is shrunk.
   const dims = await pngSize($, png)
+  const whole = { path: png, ...dims }
   if (Math.max(dims.width, dims.height) > MAX_STILL) {
     state.generation += 1
     const small = `${state.TMP}/${png.split('/').pop()!.replace(/\.png$/i, '')}-${state.generation}-small.png`
@@ -1647,330 +2101,7 @@ export async function prepare($: EngineInterface, raw: string, title?: string, k
   }
   state.generation += 1
 
-  return { kind: 'image', path: png, source: real, ...(await pngSize($, png)), sourceWidth: dims.width, sourceHeight: dims.height, title: name, generation: state.generation }
-}
-
-// ── document.ts ───────────────────────────────────────────────────────────
-// Documents shown as pages: a PDF rasterized a page at a time, and Markdown
-// or a Mermaid file printed to a PDF first, through the same pages. The
-// page's HTML is built here from escaped text only; the only script it runs
-// is the plugin's own pinned copy of Mermaid, offline.
-
-
-
-export const DOCUMENT = /\.(pdf|md|markdown|mmd|mermaid)$/i
-export const isDocument = (path: string) => DOCUMENT.test(path)
-export const isPrinted = (path: string) => /\.(md|markdown|mmd|mermaid)$/i.test(path)
-
-// A page's width in pixels: portrait paper fits any card, and the terminal
-// never enlarges a picture, so one size serves every window.
-export const PAGE_WIDTH = 1100
-export const DOC_TIMEOUT_MS = 30000
-export const POPPLER_TIMEOUT_MS = 60000
-export const MD_MAX_BYTES = 33_554_432
-export const DOC_MAX_PAGES = 100
-
-// ── Markdown to HTML, escaped first ───────────────────────────────────────
-
-const escapeText = (s: string) =>
-  s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-
-// An image's source is an embedded picture, a web address or a file beside the
-// document (the page's base is the document's folder); any other scheme is refused.
-const imageSrc = (src: string) =>
-  /^data:image\/(png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/i.test(src) || /^https?:\/\//i.test(src) || !/^[a-z][a-z0-9+.-]*:/i.test(src) || /^[A-Za-z]:[\\/]/.test(src)
-
-const inline = (raw: string, refs: Map<string, string> = new Map()) => {
-  let t = escapeText(raw)
-  t = t.replace(/`([^`]+)`/g, '<code>$1</code>')
-  // Images go first, so a link never takes the brackets of one. ![alt](src),
-  // ![alt][ref] and ![alt] with [ref]: src defined anywhere in the document.
-  const img = (alt: string, src: string | undefined) =>
-    src && imageSrc(src) ? `<img src="${src.replace(/\s/g, '')}" alt="${alt}">` : alt
-  t = t.replace(/!\[([^\]]*)\]\(\s*(?:&lt;)?([^)\s]+?)(?:&gt;)?(?:\s+&quot;[^)]*&quot;)?\s*\)/g, (_m, alt: string, src: string) => img(alt, src))
-  t = t.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (_m, alt: string, ref: string) => img(alt, refs.get((ref || alt).toLowerCase())))
-  t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-  t = t.replace(/\*([^*]+)\*/g, '<i>$1</i>')
-  // A link's target is a page or a file only: anything with a scheme another
-  // than http(s), and any scheme a browser might act on, is refused.
-  t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, href: string) =>
-    /^https?:\/\//i.test(href) ? `<a href="${href}">${label}</a>` : label)
-  return t
-}
-
-export function markdownBody(text: string): string {
-  return parseMarkdown(text).body
-}
-
-function parseMarkdown(text: string): { body: string; diagrams: string[] } {
-  const diagrams: string[] = []
-  // Reference definitions ([ref]: <src>, as Google Docs exports images) are
-  // gathered first and left out of the page.
-  const refs = new Map<string, string>()
-  const body = text.replace(/\r\n/g, '\n').replace(/^ {0,3}\[([^\]]+)\]:[ \t]*<?([^>\s]+)>?(?:[ \t]+"[^"\n]*")?[ \t]*$/gm, (_m, ref: string, src: string) => {
-    refs.set(ref.toLowerCase(), escapeText(src)); return ''
-  })
-
-  const out: string[] = []
-  let codeLines: string[] | null = null
-  let codeKind = ''
-  let inQuote = false
-  let list: 'ul' | 'ol' | null = null
-  let listItems: string[] = []
-  const closeList = () => { if (list) { out.push(`<${list}>${listItems.join('')}</${list}>`); list = null; listItems = [] } }
-  const cells = (row: string) => row.replace(/^\||\|$/g, '').split('|').map(c => c.trim())
-  const lines = body.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    const s = lines[i]!.trim()
-    if (s.startsWith('```')) {
-      closeList()
-      if (inQuote) { out.push('</blockquote>'); inQuote = false }
-      if (codeLines !== null) {
-        if (codeKind === 'mermaid') { diagrams.push(codeLines.join('\n')); out.push(`<div class="mmd" data-i="${diagrams.length - 1}"></div>`) }
-        else out.push(`<pre><code>${codeLines.map(escapeText).join('\n')}</code></pre>`)
-        codeLines = null
-      } else { codeLines = []; codeKind = s.slice(3).trim().toLowerCase() }
-      continue
-    }
-    if (codeLines !== null) { codeLines.push(lines[i]!); continue }
-    const head = /^(#{1,6})\s+(.*)$/.exec(s)
-    if (head) { closeList(); if (inQuote) { out.push('</blockquote>'); inQuote = false } out.push(`<h${head[1]!.length}>${inline(head[2]!, refs)}</h${head[1]!.length}>`); continue }
-    // A table: a header row, a --- row, at least one body row.
-    const isRow = (l: string) => /^\|.*\|$/.test(l)
-    if (isRow(s) && /^\|[\s:|-]+\|$/.test(lines[i + 1]?.trim() ?? '') && lines[i + 2] !== undefined && isRow(lines[i + 2]!.trim())) {
-      closeList()
-      const head = cells(s)
-      const rows: string[][] = []
-      let k = i + 2
-      while (k < lines.length && isRow(lines[k]!.trim())) { rows.push(cells(lines[k]!.trim())); k++ }
-      out.push(`<table><thead><tr>${head.map(c => `<th>${inline(c, refs)}</th>`).join('')}</tr></thead><tbody>`)
-      for (const r of rows) out.push(`<tr>${r.map(c => `<td>${inline(c, refs)}</td>`).join('')}</tr>`)
-      out.push('</tbody></table>')
-      i = k - 1
-      continue
-    }
-    const li = /^[-*]\s+(.*)$/.exec(s)
-    if (li) {
-      if (inQuote) { out.push('</blockquote>'); inQuote = false }
-      if (list !== 'ul') { closeList(); list = 'ul' }
-      listItems.push(`<li>${inline(li[1]!, refs)}</li>`)
-      continue
-    }
-    const oi = /^\d+\.\s+(.*)$/.exec(s)
-    if (oi) {
-      if (inQuote) { out.push('</blockquote>'); inQuote = false }
-      if (list !== 'ol') { closeList(); list = 'ol' }
-      listItems.push(`<li>${inline(oi[1]!, refs)}</li>`)
-      continue
-    }
-    if (s.startsWith('>')) {
-      closeList()
-      if (!inQuote) { out.push('<blockquote>'); inQuote = true }
-      out.push(`${inline(s.replace(/^>\s?/, ''), refs)}<br>`)
-      continue
-    }
-    if (inQuote) { out.push('</blockquote>'); inQuote = false }
-    if (s === '---') { closeList(); out.push('<hr>'); continue }
-    if (!s) { closeList(); continue }
-    closeList()
-    out.push(`<p>${inline(s, refs)}</p>`)
-  }
-  closeList()
-  if (inQuote) out.push('</blockquote>')
-  if (codeLines !== null) out.push(`<pre><code>${codeLines.map(escapeText).join('\n')}</code></pre>`)
-  return { body: out.join('\n'), diagrams }
-}
-
-// ── The printed page ──────────────────────────────────────────────────────
-
-const scriptJson = (xs: string[]) =>
-  JSON.stringify(xs).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
-
-export function documentHtml(text: string, title: string, base: string, mermaidPath: string, bare = false): string {
-  const parsed = bare ? { body: '<div class="mmd wide" data-i="0"></div>', diagrams: [text] } : parseMarkdown(text)
-  const body = parsed.body
-  const graphs = scriptJson(parsed.diagrams)
-  const fontDir = mermaidPath.replace(/[^/\\]*$/, '')
-  const doc = `<!doctype html><meta charset="utf-8"><title>${escapeText(title)}</title>
-<base href="${fileUrl(base)}">
-<style>@page{margin:22mm 24mm}
-@font-face{font-family:Nunito;font-weight:200 1000;font-display:block;src:url("${fileUrl(fontDir)}nunito-latin.woff2") format("woff2");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
-@font-face{font-family:Nunito;font-weight:200 1000;font-display:block;src:url("${fileUrl(fontDir)}nunito-latin-ext.woff2") format("woff2");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}
-:root{--ink:#14161a;--dim:#5d6573;--line:#e4e7eb;--wash:#f4f5f7}
-html{-webkit-text-size-adjust:100%}
-body{font:16px/1.7 Nunito,-apple-system,'Segoe UI',Helvetica,sans-serif;margin:0 auto;padding:56px 72px 64px;max-width:860px;box-sizing:border-box;color:var(--ink);-webkit-font-smoothing:antialiased;${bare ? 'text-align:center' : ''}}
-@media print{body{padding:0;max-width:none;margin:0}}
-h1,h2,h3,h4{font-weight:800;line-height:1.18;letter-spacing:-.015em;margin:2em 0 .55em;break-after:avoid}
-h1{font-size:3em;line-height:1.05;letter-spacing:-.03em;margin:0 0 .45em}
-h1+p{font-size:1.2em;line-height:1.55;color:var(--dim);margin-bottom:1.6em}
-h2{font-size:1.7em}h3{font-size:1.25em}h4{font-size:1.05em}
-p{margin:.85em 0}
-ul,ol{margin:.9em 0;padding-left:1.4em}li{margin:.4em 0}
-img{display:block;max-width:100%;height:auto;border-radius:4px;border:1px solid var(--line);margin:1.6em 0;break-inside:avoid}
-pre{background:var(--wash);padding:16px 18px;border-radius:4px;font:13px/1.6 ui-monospace,'Cascadia Mono',Menlo,monospace;white-space:pre-wrap;overflow-x:auto;margin:1.4em 0}
-code{font:.88em ui-monospace,'Cascadia Mono',Menlo,monospace;background:var(--wash);border-radius:4px;padding:.12em .38em}
-pre code{background:none;padding:0;font-size:1em}
-blockquote{margin:1.6em 0;padding:.1em 0 .1em 1.1em;border-left:3px solid var(--ink);font-size:1.2em;line-height:1.5;font-weight:600}
-table{border-collapse:collapse;width:100%;margin:1.4em 0;font-variant-numeric:tabular-nums}
-th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line)}th{font-weight:800;border-bottom:1.5px solid var(--ink)}
-td:not(:first-child),th:not(:first-child){text-align:right}
-a{color:#0b57d0;text-decoration:none}a:hover{text-decoration:underline}
-hr{border:0;border-top:1px solid var(--line);margin:2.2em 0}
-.mmd{margin:1.4em 0}.mmd.wide{margin:0}.mmd svg{max-width:100%}</style>
-${body}
-<script src="${fileUrl(mermaidPath)}"></script>
-<script>mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'neutral'});
-const G=${graphs};const all=[...document.querySelectorAll('.mmd')];
-(async()=>{for(const el of all){try{el.innerHTML=(await mermaid.render('m'+el.dataset.i,G[+el.dataset.i])).svg}catch(e){el.innerHTML='<pre class="mmd-error"></pre>';el.dataset.error=String(e)}el.removeAttribute('data-i')}
-const ok=!document.querySelector('.mmd-error');document.documentElement.setAttribute('data-syw-document',ok?'ready':'error');document.title='R'+all.length+(ok?'':'E')})()</script>`
-  return doc
-}
-
-// ── The commands that make the pages ──────────────────────────────────────
-
-export const pdfInfoArgv = (pdfinfo: string, pdf: string) => [pdfinfo, pdf]
-export const pdfPageArgv = (pdftoppm: string, pdf: string, dir: string, page: number, width = PAGE_WIDTH) => [
-  pdftoppm, '-png', '-scale-to-x', String(width), '-scale-to-y', '-1',
-  '-f', String(page), '-l', String(page), '-singlefile', pdf,
-  `${dir}/p${String(page).padStart(5, '0')}`,
-]
-// The print run prints the page and returns its rendered DOM in the same
-// load, through a profile of the plugin's own: the person's profile is never
-// touched, and the readiness verdict is about the very page that printed.
-export const docPrintArgv = (chrome: string, html: string, pdf: string) => [
-  chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-  `--user-data-dir=${pdf}.profile`, '--virtual-time-budget=8000',
-  `--print-to-pdf=${pdf}`, '--no-pdf-header-footer', '--dump-dom', html,
-]
-
-// How a document's preparation failed, in words the person and Claude get.
-export const docErrorOf = (why: string, name: string) => {
-  if (why === 'poppler') return { kind: 'other' as const, message: `documents need poppler's pdftoppm and pdfinfo, which aren't installed. Install them (for example \`sudo apt install poppler-utils\` or \`brew install poppler\`), restart Claude Code, then show ${name} again.` }
-  if (why === 'chrome') return { kind: 'other' as const, message: `markdown documents need Chrome or Chromium, and none was found. Install one, restart Claude Code, then show ${name} again.` }
-  if (why === 'pages') return { kind: 'other' as const, message: `${name} has more than ${DOC_MAX_PAGES} pages, more than the player shows. Show a shorter extract of it instead.` }
-  if (why === 'mermaid') return { kind: 'other' as const, message: `${name} has a Mermaid diagram that could not be drawn, so the document was not shown. Fix the diagram's syntax and show it again.` }
-  return { kind: 'other' as const, message: `${name} couldn't be read as a document: ${why}` }
-}
-
-// Reads the page count out of pdfinfo's output.
-export function docPageCount(facts: string): number {
-  const m = /^Pages:\s+(\d+)/m.exec(facts)
-  return m ? Number(m[1]) : 0
-}
-
-// The page as text after printing. The page's own script marks the document
-// element 'ready' once every diagram holder has been drawn (or 'error' when
-// one failed); no marker means the script never ran. Reading loose text here
-// would let a person's own words fake a verdict.
-export const domIsReady = (dom: string) => dom.includes('data-syw-document="ready"')
-export const domHasError = (dom: string) => dom.includes('data-syw-document="error"')
-
-// ── Preparing a document ──────────────────────────────────────────────────
-
-
-// The rendered page's look. Bump this when documentHtml's output changes:
-// the cache folder's name carries it, so every file re-renders once with the
-// new look while the old folders wait for the week-old cleanup.
-const DOC_STYLE = 'v3'
-
-function mermaidAsset($: EngineInterface) { return `${$.plugin.root}/assets/vendor/mermaid.min.js` }
-
-// One document, prepared once per file: page one is rasterized now, the rest
-// when they are asked for (see pageAt). The printed PDF of a Markdown file is
-// built beside its pages and moved into place whole.
-let docAttempt = 0
-const docSession = Math.random().toString(36).slice(2)
-
-export async function prepareDocument($: EngineInterface, real: string, title: string, originOf?: string): Promise<Shown> {
-  const name = real.split('/').pop() || real
-  if (!(await exists($, state.pdftoppm)) || !(await exists($, state.pdfinfo))) throw new Error(docErrorOf('poppler', name).message)
-  const printed = isPrinted(real)
-  if (printed && !state.chrome) throw new Error(docErrorOf('chrome', name).message)
-
-  const id = ((await identityOf($, originOf ?? real).catch(() => undefined) ?? keyOf(originOf ?? real)).slice(0, 10))
-  const dir = `${state.TMP}/d-${DOC_STYLE}-${id}`
-  const html = `${dir}.html`
-  const pdf = printed ? `${dir}.pdf` : real
-  const first = `${dir}/f00001.png`
-  // This attempt's own names: two preparations of one file never write where
-  // the other writes (the attempt map in sound.ts is the same pattern).
-  const attempt = docSession + Date.now().toString(36) + (docAttempt += 1).toString(36)
-
-  const facts = await runTool($, pdfInfoArgv(state.pdfinfo, printed ? `${pdf}` : real))
-  // A printed document has no PDF yet on its first show; the count comes after
-  // the print. A PDF file's count is known up front.
-  let count = 0
-  if (facts.exitCode === 0) count = docPageCount(facts.stdout)
-  if (!printed && (facts.exitCode !== 0 || count < 1)) throw new Error(docErrorOf('PDF is unreadable, empty or password protected', name).message)
-  if (count > DOC_MAX_PAGES) throw new Error(docErrorOf('pages', name).message)
-
-  if (await isGone($, first)) {
-    if (printed) {
-      const text = String(await $.fs.read(real).catch(() => {
-        throw new Error(docErrorOf('could not be read', name).message)
-      }))
-      if (text.length > MD_MAX_BYTES) throw new Error(docErrorOf(`is larger than the ${MD_MAX_BYTES >> 20} MiB the player prints`, name).message)
-      const base = real.slice(0, real.lastIndexOf('/'))
-      const partHtml = `${dir}.${attempt}.html`
-      const partPdf = `${dir}.${attempt}.part.pdf`
-      await $.fs.write(partHtml, documentHtml(text, title, base, mermaidAsset($), /\.(mmd|mermaid)$/i.test(real)))
-      const print = await runTool($, docPrintArgv(state.chrome, partHtml, partPdf), { timeoutMs: DOC_TIMEOUT_MS })
-      await runTool($, ['rm', '-rf', '--', `${partPdf}.profile`]).catch(() => undefined)
-      if (print.exitCode !== 0) throw new Error(docErrorOf(`the browser could not print it (${print.stderr.trim().slice(0, 120)})`, name).message)
-      if (domHasError(print.stdout) || !domIsReady(print.stdout)) throw new Error(docErrorOf('mermaid', name).message)
-      if ((await runTool($, ['mv', '-f', partPdf, pdf])).exitCode !== 0) throw new Error(docErrorOf('could not be finished', name).message)
-      if ((await runTool($, ['mv', '-f', partHtml, html])).exitCode !== 0) throw new Error(docErrorOf('could not be finished', name).message)
-      const printedFacts = await runTool($, pdfInfoArgv(state.pdfinfo, pdf))
-      const printedCount = docPageCount(printedFacts.stdout)
-      if (printedFacts.exitCode !== 0 || printedCount < 1) throw new Error(docErrorOf('was printed with no pages', name).message)
-      if (printedCount > DOC_MAX_PAGES) throw new Error(docErrorOf('pages', name).message)
-      count = printedCount
-    }
-    await runTool($, ['mkdir', '-p', dir])
-    const moved1 = await rasterPage($, pdf, dir, 1)
-    if (moved1 !== first) throw new Error(docErrorOf('poppler could not rasterize page 1', name).message)
-  }
-  const size = await pngSize($, first)
-  return {
-    kind: 'document', path: first, source: real, width: size.width, height: size.height,
-    title, generation: ++state.generation, pages: { dir, count, pdf },
-    ...(printed ? { documentOpen: html } : {}),
-  }
-}
-
-// The rendered page a document opens, refreshed using the current generator
-// even when the card itself was saved before the plugin was reloaded.
-export async function documentView($: EngineInterface, media: Shown): Promise<string | null> {
-  const source = media.origin ?? media.source
-  if (!source) return null
-  const fresh = await prepareDocument($, source, media.title)
-  return fresh.documentOpen ?? null
-}
-
-// The raster of one page, made when it is first asked for. A printed document
-// rasterizes from its own printed PDF, not from the Markdown or Mermaid file:
-// poppler cannot read those. Pages sit beside each other in the document's
-// own folder, so the week-old cleanup takes the whole document together.
-export async function docPage($: EngineInterface, media: Shown, page: number): Promise<string | null> {
-  const pages = media.pages
-  const pdf = pages?.pdf ?? media.source
-  if (!pages || !pdf) return null
-  const at = Math.max(0, Math.min(page, pages.count - 1))
-  const file = `${pages.dir}/f${String(at + 1).padStart(5, '0')}.png`
-  if (!(await exists($, file))) return await rasterPage($, pdf, pages.dir, at + 1) === file ? file : null
-  return file
-}
-
-// Renders one page to a side name and moves it into place whole: a render
-// that dies midway never leaves a half-written page behind as a cached page.
-async function rasterPage($: EngineInterface, pdf: string, dir: string, page: number): Promise<string | null> {
-  await runTool($, ['mkdir', '-p', dir]).catch(() => undefined)
-  const final = `${dir}/f${String(page).padStart(5, '0')}.png`
-  const part = `${dir}/p${String(page).padStart(5, '0')}`
-  const made = await runTool($, pdfPageArgv(state.pdftoppm, pdf, dir, page), { timeoutMs: POPPLER_TIMEOUT_MS })
-  if (made.exitCode !== 0) return null
-  if ((await runTool($, ['mv', '-f', `${part}.png`, final])).exitCode !== 0) return null
-  return (await isGone($, final)) ? null : final
+  return { kind: 'image', path: png, source: real, ...(await pngSize($, png)), sourceWidth: dims.width, sourceHeight: dims.height, title: name, generation: state.generation, ...(isTall(dims.width, dims.height) ? { whole } : {}) }
 }
 
 // ── history.ts ────────────────────────────────────────────────────────────
@@ -2177,6 +2308,133 @@ export async function preparedOf($: EngineInterface, path: string): Promise<Show
 export function remember(path: string, made: Shown) {
   prepared.set(path, made)
   if (prepared.size > 200) prepared.delete(prepared.keys().next().value!)
+}
+
+// ── tall.ts ───────────────────────────────────────────────────────────────
+// A picture much taller than a screen, cut into screen-sized parts, and the
+// place in a window that holds several of them.
+
+
+
+// The overview beside a part, and the part numbers along it, in columns.
+export const STRIP = 16
+export const MARKS = 3
+export const TALL_ROOM = STRIP + MARKS + 2
+const STRIP_HEIGHT = 1800
+const GRAY_COLUMNS = 96
+const GRAY_MAX = 4_000_000
+
+const wholeOf = (side: Shown): Part => side.whole ?? { path: side.path, width: side.width, height: side.height }
+
+async function gapsIn($: EngineInterface, whole: Part): Promise<Gap[]> {
+  if (whole.height * GRAY_COLUMNS > GRAY_MAX) return []
+  state.generation += 1
+  const raw = `${state.TMP}/gray-${state.generation}-${keyOf(whole.path)}`
+  await runTool($, ['mkdir', '-p', state.TMP])
+  const made = await runTool($, [state.ffmpeg, '-v', 'error', '-y', '-i', whole.path, '-vf', `scale=${GRAY_COLUMNS}:ih:flags=area,format=gray`, '-frames:v', '1', '-f', 'rawvideo', raw])
+  if (made.exitCode !== 0) return []
+  const { base64 } = await $.fs.read(raw, { as: 'bytes' }) as unknown as { base64?: string }
+  void runTool($, ['rm', '-f', raw]).catch(() => undefined)
+  return gapsOf(Uint8Array.from(atob(base64 ?? ''), c => c.charCodeAt(0)), GRAY_COLUMNS)
+}
+
+// A side's parts and its overview, by where they are kept.
+export type Tall = { dir: string; cuts: Cut[]; parts: Part[]; strip: Part }
+export function tallOf(side: Shown, plan: Split): Tall {
+  const whole = wholeOf(side)
+  const cuts = scaleCuts(plan.cuts, plan.width, whole.width)
+  const bottom = cuts.at(-1)!.bottom
+  const dir = `${state.TMP}/s-${keyOf(`${whole.path}|${plan.wide}|${JSON.stringify(cuts)}`)}`
+  const height = Math.min(STRIP_HEIGHT, bottom)
+  return {
+    dir, cuts,
+    parts: cuts.map((c, i) => ({ path: `${dir}/${i + 1}.png`, width: plan.wide, height: Math.round(((c.bottom - c.top) * plan.wide) / whole.width) })),
+    strip: { path: `${dir}/strip.png`, width: Math.max(1, Math.round((whole.width * height) / bottom)), height },
+  }
+}
+
+// Cut in a folder of its own and moved into place whole, so a draw never
+// reads a part still being written.
+const cutting = new Map<string, Promise<void>>()
+export function cutParts($: EngineInterface, side: Shown, plan: Split): Promise<void> {
+  const { dir, cuts, parts, strip } = tallOf(side, plan)
+  const job = cutting.get(dir) ?? (async () => {
+    if (await exists($, strip.path)) return
+    state.generation += 1
+    const made = `${dir}-${state.generation}`
+    await runTool($, ['mkdir', '-p', made])
+    const inMade = (p: Part) => p.path.replace(dir, made)
+    const graph = [
+      `[0:v]pad=iw:max(ih\\,${cuts.at(-1)!.bottom}):0:0:color=${SIDEBAR.replace('#', '0x')},split=${parts.length + 1}[s]${parts.map((_, i) => `[a${i}]`).join('')}`,
+      ...cuts.map((c, i) => `[a${i}]crop=iw:${c.bottom - c.top}:0:${c.top},scale=${parts[i]!.width}:${parts[i]!.height}:flags=lanczos[p${i}]`),
+      `[s]scale=${strip.width}:${strip.height}:flags=area[strip]`,
+    ].join(';')
+    const outputs = [...parts.flatMap((p, i) => ['-map', `[p${i}]`, '-frames:v', '1', inMade(p)]), '-map', '[strip]', '-frames:v', '1', inMade(strip)]
+    const cut = await runTool($, [state.ffmpeg, '-v', 'error', '-y', '-i', wholeOf(side).path, '-filter_complex', graph, ...outputs])
+    if (cut.exitCode !== 0) throw new Error(`could not split ${side.title}: ${cut.stderr.trim().slice(0, 200)}`)
+    await runTool($, ['rm', '-rf', '--', dir])
+    await runTool($, ['mv', made, dir])
+  })().finally(() => cutting.delete(dir))
+  cutting.set(dir, job)
+  return job
+}
+
+// A tall page and its before side, cut at the same places. Anything else, and
+// a page that can't be cut, comes back as it was.
+export async function splitTall($: EngineInterface, shown: Shown): Promise<Shown> {
+  const before = shown.compare
+  if (shown.kind !== 'image' || (before && before.kind !== 'image')) return shown
+  const ours = wholeOf(shown), theirs = before && wholeOf(before)
+  const end = theirs ? Math.round((theirs.height * ours.width) / theirs.width) : 0
+  const height = Math.max(ours.height, end)
+  if (!isTall(ours.width, height) || !(await exists($, state.ffmpeg))) return shown
+  try {
+    const [mine, other] = await Promise.all([gapsIn($, ours), theirs ? gapsIn($, theirs) : []])
+    const cuts = planCuts(ours.width, height, theirs ? sharedGaps(mine, scaleGaps(other, theirs.width, ours.width), ours.height, end) : mine)
+    if (!cuts.length) return shown
+    const tallest = Math.max(...cuts.map(c => c.bottom - c.top))
+    const term = state.termSize && { ...state.termSize, columns: state.termSize.columns - TALL_ROOM }
+    const wide = Math.max(ours.width, Math.min(frameWidth(ours.width, tallest, term, state.cell), ours.width * 2))
+    const plan = { cuts, width: ours.width, wide }
+    const made: Shown = { ...shown, whole: ours, split: plan, ...(before ? { compare: { ...before, whole: theirs } } : {}) }
+    await Promise.all([cutParts($, made, plan), made.compare && cutParts($, made.compare, plan)])
+    return made
+  } catch {
+    return shown
+  }
+}
+
+export const placesOf = (shown: Shown) => placesIn((shown.screens ?? [shown]).map(s => s.split?.cuts.length ?? 0))
+
+// One part as a picture of its own; Open still opens the whole page.
+export function partOf(side: Shown, plan: Split, part: number): Shown {
+  const whole = wholeOf(side)
+  const one = tallOf(side, plan).parts[Math.min(part, plan.cuts.length - 1)]!
+  return { ...side, ...one, source: one.path, origin: side.origin ?? side.source, whole, sourceWidth: whole.width, sourceHeight: whole.height }
+}
+
+// Several screens as handed in: { path, title?, compare? } or bare paths, as
+// an array or the same array sent as JSON text.
+export type Screen = { path: string; title?: string; compare?: string }
+export function screensOf(value: unknown): Screen[] {
+  if (typeof value === 'string') {
+    try { return screensOf(JSON.parse(value)) } catch { return [] }
+  }
+  if (!Array.isArray(value)) return []
+  const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+  return value.flatMap(v => {
+    const one = (typeof v === 'string' ? { path: v } : v ?? {}) as Record<string, unknown>
+    const path = text(one.path)
+    return path ? [{ path, title: text(one.title), compare: text(one.compare) }] : []
+  })
+}
+
+// What one screen brings to the window; the report around it is shared.
+export const screenOnly = ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split: plan }: Shown): Shown =>
+  ({ kind, path, source, origin, width, height, sourceWidth, sourceHeight, title, generation, compare, history, historyAt, whole, split: plan })
+export const atScreen = (shown: Shown, screen: number): Shown => {
+  const one = shown.screens?.[screen]
+  return one ? { ...shown, compare: undefined, history: undefined, historyAt: undefined, whole: undefined, split: undefined, ...one } : shown
 }
 
 // ── tour.ts ───────────────────────────────────────────────────────────────
@@ -2604,6 +2862,8 @@ type Player = {
   isSplit?: boolean
   // which earlier version the compared side is, when there are several
   step?: number
+  // which screen or part is up, of several (placesOf)
+  place?: number
   // the sidebar lists the versions instead of what changed
   isHistory?: boolean
   // scrolled out of view since it was last drawn
@@ -2738,11 +2998,11 @@ function fitCopy($: EngineInterface, site: string, m: Shown, need: number) {
   let made = copies.get(key)
   if (!made) copies.set(key, (made = new Map()))
   if (!made.has(m.width)) made.set(m.width, { path: m.path, width: m.width, height: m.height, generation: m.generation, frames: m.frames })
-  // Standard keeps its behaviour from before Picture size: the widest copy is
+  // Medium keeps its behaviour from before Picture size: the widest copy is
   // drawn, and a copy is only ever made bigger, at the width the box needs.
   // Its box hardly changes between window sizes, so it never pays for copies
   // after a resize. Large draws and makes fitted copies (above).
-  const isFitted = !settings.standard_size
+  const isFitted = settings.large_size
   const widths = [...made.keys()]
   const best = made.get(isFitted ? bestCopy(widths, need)! : Math.max(...widths))!
   if (best.path !== m.path) Object.assign(m, best)
@@ -2802,7 +3062,14 @@ async function widenStill($: EngineInterface, source: string, width: number): Pr
   return { kind: 'image', path: out, source, ...(await pngSize($, out)), title: '', generation: state.generation }
 }
 // The window size the cell was last measured at (see Viewer).
-let cellFor = ''
+const cellFor = new Map<string, string>()
+// Whether a view's window changed since it last asked. Each view keeps its own:
+// two of different sizes sharing one took turns looking changed on every draw.
+export function isNewSize(site: string, size: string) {
+  const isNew = cellFor.get(site) !== size
+  cellFor.set(site, size)
+  return isNew
+}
 
 // What a check did between the compared side and this one.
 export function checkDiff(now: Check[] = [], before: Check[] = []) {
@@ -3060,7 +3327,7 @@ async function blit($: EngineInterface, site: string, key: string, media: Shown,
       noteDrawn(site, media.width, media.height)
       const box = players.get(site)?.box
       event('frame', { site, frame: job.frame, width: media.width, box: box && `${box.columns}x${box.rows}`, ms: Date.now() - at })
-      if (box && state.cell && !settings.standard_size && isWiderThanBox(media.width, box.columns, state.cell.width)) problem('frame_wider_than_box', { site, width: media.width, box: `${box.columns}x${box.rows}`, cell: state.cell.width })
+      if (box && state.cell && settings.large_size && isWiderThanBox(media.width, box.columns, state.cell.width)) problem('frame_wider_than_box', { site, width: media.width, box: `${box.columns}x${box.rows}`, cell: state.cell.width })
       lane.last = job.file
       job = lane.next
       lane.next = undefined
@@ -3419,22 +3686,15 @@ function Picture(ui: Ui, $: EngineInterface, site: string, shown: Shown, media: 
   return <Box width={frame.columns} height={frame.rows} justifyContent="center" alignItems="center">{image}</Box>
 }
 
-// A document's pages: back and forward, with the count between them, on
-// the left of the row under the page, where a video's skips sit. Nothing
-// plays and nothing sounds; a page is a picture the reader turns to.
-function PageButtons(ui: Ui, $: EngineInterface, site: string, media: Shown) {
+// A document's pages, a tall page's parts or several screens: back and
+// forward, with the count between them, on the left of the row under the
+// picture, where a video's skips sit. Nothing plays and nothing sounds.
+function PageButtons(ui: Ui, at: number, count: number, name: string, go: (to: number) => void) {
   const { Text, Button } = ui
-  const one = player(site)
-  const pages = media.pages!
-  const at = Math.min(one.frame, pages.count - 1)
-  const go = (to: number) => {
-    one.frame = Math.max(0, Math.min(to, pages.count - 1))
-    redraw($, site)
-  }
   return [
-    pages.count > 1 && <Button key="prev" plain dimColor={at === 0} label="‹ Prev" onPress={() => { act('page_prev'); go(at - 1) }} />,
-    <Text key="page-count" dimColor>{`Page ${at + 1} of ${pages.count}`}</Text>,
-    pages.count > 1 && <Button key="next" plain dimColor={at >= pages.count - 1} label="Next ›" onPress={() => { act('page_next'); go(at + 1) }} />,
+    count > 1 && <Button key="prev" plain dimColor={at === 0} label="‹ Prev" onPress={() => { act('page_prev'); go(Math.max(0, at - 1)) }} />,
+    <Text key="page-count" dimColor>{`${name}${at + 1} of ${count}`}</Text>,
+    count > 1 && <Button key="next" plain dimColor={at >= count - 1} label="Next ›" onPress={() => { act('page_next'); go(Math.min(count - 1, at + 1)) }} />,
   ]
 }
 
@@ -3497,6 +3757,39 @@ export function atStep(shown: Shown, site: string): Shown {
   return picked ? { ...shown, compare: picked } : shown
 }
 
+// What the window holds at its place: one screen of several, and of a tall
+// page one part on both sides, each an ordinary picture to all that follows.
+const placeAt = (shown: Shown, site: string) => Math.min(player(site).place ?? 0, placesOf(shown).length - 1)
+export function atPlace(raw: Shown, site: string): Shown {
+  const { screen, part } = placesOf(raw)[placeAt(raw, site)]!
+  const shown = atStep(atScreen(raw, screen), site)
+  const { split: plan, compare } = shown
+  if (!plan) return shown
+  return { ...partOf(shown, plan, part), ...(compare ? { compare: partOf(compare, plan, part) } : {}) }
+}
+function goToPlace($: EngineInterface, site: string, to: number) {
+  act('page')
+  player(site).place = Math.max(0, to)
+  redraw($, site)
+}
+
+// Beside the overview: each part's number where it starts, and a bar along
+// the part on screen.
+function Marks(ui: Ui, $: EngineInterface, site: string, shown: Shown, tall: Tall, rows: number) {
+  const { Box, Text, Button } = ui
+  const at = placeAt(shown, site)
+  const { screen, part } = placesOf(shown)[at]!
+  const first = placesOf(shown).findIndex(p => p.screen === screen)
+  const parts = Array.from({ length: rows }, (_, row) => partAtRow(tall.cuts, tall.cuts.at(-1)!.bottom, rows, row))
+  return (
+    <Box flexDirection="column" width={MARKS}>
+      {parts.map((p, row) => p !== parts[row - 1]
+        ? <Button key={`part-${p}`} plain dimColor={p !== part} label={`${p === part ? '▌' : ' '}${p + 1}`} onPress={() => goToPlace($, site, first + p)} />
+        : <Text key={`row-${row}`} color="suggestion">{p === part ? '▌' : ' '}</Text>)}
+    </Box>
+  )
+}
+
 // Puts an earlier version on the original side, read the first time it is
 // picked; the newest entry is the updated side itself.
 function pickVersion($: EngineInterface, site: string, shown: Shown, to: number) {
@@ -3505,7 +3798,8 @@ function pickVersion($: EngineInterface, site: string, shown: Shown, to: number)
   if (one.isSplit) split($, site, shown, false)
   const picked = history[to]
   if (!picked) return flip($, site, shown, false)
-  void preparedOf($, picked.path).then(version => {
+  void preparedOf($, picked.path).then(async version => {
+    if (shown.split) await cutParts($, version, shown.split)
     forgetPicture(site)
     one.step = to
     if (!one.isCompare) flip($, site, { ...shown, compare: version }, true)
@@ -4156,7 +4450,7 @@ export async function Viewer(
   viewport: { columns: number; rows: number } | undefined,
 ) {
   const ui = $.ui.resolve(e) as Ui
-  const { Box, Text, Button, Link } = ui
+  const { Box, Text, Button, Link, Image } = ui
   const one = player(site)
   const baseMedia = sideOf(shown, site)
   const docPages = baseMedia.pages
@@ -4176,21 +4470,26 @@ export async function Viewer(
   const source = media.origin ?? media.source ?? media.path
   const columns = viewport?.columns ?? 100
   const hasReport = !!(shown.change || shown.changes?.length || shown.summary?.length || shown.checks?.length || (one.isHistory && shown.history))
-  const layout = layoutOf({ columns, rows: viewport?.rows ?? 40, isPane, hasReport })
+  const tall = shown.split && tallOf(media, shown.split)
+  const beside = tall ? TALL_ROOM : 0
+  const layout = layoutOf({ columns: columns - beside, rows: viewport?.rows ?? 40, isPane, hasReport })
+  // Every part keeps one scale, the tallest's, so stepping never moves the frame.
+  const tallest = tall ? Math.max(...tall.parts.map(p => p.height)) : 0
   const isWide = layout.isWide
   const other = shown.compare ? (media === shown ? shown.compare : shown) : null
   // Each side is drawn from the copy that fits its box (see fitCopy).
   // iTerm2 scales a picture into its box itself, so it never needs a copy
   // fitted to the box (which also shrank the box after the first draw).
-  if (state.cell && state.terminalName !== 'iterm2') for (const side of [media, other]) if (side && side.kind !== 'document') fitCopy($, site, side, pixelsFor(targetBox(side.width, side.height, layout, state.cell), state.cell, side.width / side.height))
+  if (state.cell && state.terminalName !== 'iterm2') for (const side of [media, other]) if (side && side.kind !== 'document') fitCopy($, site, side, pixelsFor(targetBox(side.width, tallest || side.height, layout, state.cell), state.cell, side.width / (tallest || side.height)))
   // This side's own box, and the frame it sits in: Original and Updated
   // share the larger of their two boxes, so switching never moves the layout
   // and each side draws whole at its own size, centred.
-  const own = drawBox(media.width, media.height, layout, state.cell)
-  const theirs = other ? drawBox(other.width, other.height, layout, state.cell) : own
+  const frame = tall && drawBox(media.width, (tallest * media.width) / shown.split!.wide, layout, state.cell)
+  const own = frame ? { columns: frame.columns, rows: Math.max(1, Math.round((frame.rows * media.height * shown.split!.wide) / media.width / tallest)) } : drawBox(media.width, media.height, layout, state.cell)
+  const theirs = frame ?? (other ? drawBox(other.width, other.height, layout, state.cell) : own)
   const box = { columns: Math.max(own.columns, theirs.columns), rows: Math.max(own.rows, theirs.rows) }
   noteLayout(site, { columns, rows: viewport?.rows, room: `${layout.maxCols}x${layout.maxRows}`, isWide, picture: `${media.width}x${media.height}`, box: `${own.columns}x${own.rows}`, frame: `${box.columns}x${box.rows}` })
-  if (state.cell && !settings.standard_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
+  if (state.cell && settings.large_size && isWiderThanBox(media.width, own.columns, state.cell.width)) problem('picture_wider_than_box', { site, width: media.width, box: `${own.columns}x${own.rows}`, cell: state.cell.width })
   if (!state.cell && state.canImage && !state.inTmux && !hasReportedNoCell) {
     hasReportedNoCell = true
     problem('no_cell_size', { terminal: state.terminalName })
@@ -4198,17 +4497,17 @@ export async function Viewer(
   // A new window or font size: the cell is measured again, and only a cell
   // that really changed redraws.
   const size = `${columns}x${viewport?.rows ?? 0}`
-  if (cellFor !== size) {
-    cellFor = size
+  if (isNewSize(site, size)) {
     void $.clock.sleep(0).then(() => remeasure($)).then(isChanged => { if (isChanged) redraw($) }, () => undefined)
   }
   // Copy path is dropped only when the row under the picture has no room for
   // it. The row is as wide as the controls, not the picture: a tall, thin
   // picture still has a full row of buttons under it.
-  const actionsRow = Math.max(box.columns, Math.min(Math.max(CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8))
+  const stageColumns = box.columns + beside
+  const actionsRow = Math.max(stageColumns, Math.min(Math.max(CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8))
   const isNarrow = actionsRow < (frames ? 50 : 38)
   // Under the player the report takes at least a readable width, even beside a tall, thin picture.
-  const below = hasReport && !isWide ? Math.max(box.columns, Math.min(layout.inner, 72)) : box.columns
+  const below = hasReport && !isWide ? Math.max(stageColumns, Math.min(layout.inner, 72)) : stageColumns
   const checks = media.checks ?? []
   const passed = checks.filter(c => c.ok).length
   const prNumber = shown.pr?.match(/\/pull\/(\d+)/)?.[1]
@@ -4236,6 +4535,10 @@ export async function Viewer(
   // Meanwhile the frame last on screen, or the copy's poster, is drawn. A copy
   // made for a resized window has no poster: only the chunk at the playhead
   // is cut for it.
+  if (tall && (await isGone($, media.source!)) && !(await isGone($, media.whole!.path))) {
+    void $.clock.sleep(0).then(() => cutParts($, media, shown.split!)).then(() => redraw($, site), () => undefined)
+    return <Box width={stageColumns} height={box.rows} justifyContent="center" alignItems="center"><Text dimColor>Loading…</Text></Box>
+  }
   let file = plainAt(media, one.frame)
   if (await isGone($, file)) {
     if (!media.source || media.source === file || (await isGone($, media.source))) {
@@ -4310,15 +4613,27 @@ export async function Viewer(
   // ...but never wider than the window has room for.
   // At least the controls' width, and the title bar's tabs with a little title.
   // A document's row holds the page buttons and the actions side by side.
-  const controlsMin = Math.min(Math.max(docPages ? DOC_CONTROLS_MIN : CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8)
-  const rowWidth = Math.max(box.columns, controlsMin)
+  const places = placesOf(shown).length
+  const pager = docPages
+    ? PageButtons(ui, Math.min(one.frame, docPages.count - 1), docPages.count, 'Page ', to => { one.frame = to; redraw($, site) })
+    : places > 1 && PageButtons(ui, placeAt(shown, site), places, '', to => goToPlace($, site, to))
+  const strip = tall && fit(tall.strip.width, tall.strip.height, STRIP, layout.maxRows, state.cell, false)
+  const picture = Picture(ui, $, site, shown, media, own, pic, box)
+  const controlsMin = Math.min(Math.max(pager ? DOC_CONTROLS_MIN : CONTROLS_MIN, tabsWidth(shown) + 14), columns - 8)
+  const rowWidth = Math.max(stageColumns, controlsMin)
   const stage = (
     <Box flexDirection="column" width={rowWidth} alignItems="center">
-      {Picture(ui, $, site, shown, media, own, pic, box)}
+      {tall && strip && Image ? (
+        <Box flexDirection="row" gap={1}>
+          <Image key="overview" source={await pngSource($, tall.strip.path)} columns={strip.columns} rows={strip.rows} alt=" " />
+          {Marks(ui, $, site, shown, tall, strip.rows)}
+          {picture}
+        </Box>
+      ) : picture}
       {frames && Scrub(ui, $, site, media, rowWidth, shown)}
       <Box flexDirection="row" justifyContent="space-between" columnGap={2} flexWrap="wrap" width={rowWidth}>
         <Box flexDirection="row" columnGap={2}>
-          {docPages && PageButtons(ui, $, site, media)}
+          {pager}
           {/* Audio with no way to be heard (no ffplay, or the session's speakers
               are another room's) plays silently; that must be said, not silent. */}
           {frames && media.kind === 'audio' && !soundUsable() && <Text dimColor>♪ no sound in this session</Text>}
@@ -4335,7 +4650,7 @@ export async function Viewer(
   )
 
   return (
-    <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={(isWide ? Math.max(box.columns, controlsMin) + SIDE + 3 : Math.max(box.columns, controlsMin, below)) + 4}>
+    <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} width={(isWide ? rowWidth + SIDE + 3 : Math.max(rowWidth, below)) + 4}>
       {TitleBar(ui, $, site, shown, { checks })}
       {!hasReport && prLink && (
         <Box flexDirection="row" gap={2}>
@@ -4438,10 +4753,12 @@ async function SplitView(
 // The one line a show call's row reads: what it shows, and what with.
 export function toolLine(tool: string, input: unknown, isRunning: boolean): string {
   const i = (input ?? {}) as { path?: string; title?: string; compare?: string; compare_label?: string; checks?: unknown[] }
-  const what = i.title ?? i.path?.split('/').pop() ?? ''
+  const screens = screensOf((input as { screens?: unknown } | null)?.screens)
+  const what = i.title ?? (i.path ?? screens[0]?.path)?.split('/').pop() ?? ''
   const extra = [
     i.compare ? `vs ${i.compare_label ?? i.compare.split('/').pop()}` : '',
     i.checks?.length ? `${i.checks.length} checks` : '',
+    screens.length > 1 ? `${screens.length} screens` : '',
   ].filter(Boolean)
   const verb = tool.endsWith('video') ? (isRunning ? 'Cutting video' : 'Video') : tool.endsWith('html') ? (isRunning ? 'Rendering page' : 'Page') : tool.endsWith('audio') ? (isRunning ? 'Cutting audio' : 'Audio') : tool.endsWith('document') ? (isRunning ? 'Rasterizing document' : 'Document') : isRunning ? 'Loading image' : 'Image'
 
@@ -4556,11 +4873,13 @@ export const state = {
 export const SETTINGS = [
   { field: 'stable_updates', title: 'Updates', options: ['Stable releases', 'Latest'], text: 'Automatically install plugin updates from GitHub' },
   { field: 'usage_stats', title: 'Usage data', options: ['Share anonymously', "Don't share"], text: 'Helps fix bugs and improve the product experience. No sensitive data is ever shared' },
-  { field: 'standard_size', title: 'Picture size', options: ['Standard', 'Large'], text: 'Large shows pictures and videos one and a half times bigger' },
+  { field: 'large_size', title: 'Picture size', options: ['Large', 'Medium'], text: 'Large shows pictures and videos one and a half times bigger' },
 ] as const
 export type Field = (typeof SETTINGS)[number]['field']
 // Each switch is true on its first option, the default.
-export const settings: Record<Field, boolean> = { stable_updates: true, usage_stats: true, standard_size: true }
+// (Before 1.3.0 the size was `standard_size`, saved with every other choice even
+// when nobody picked it, so it isn't read: everyone starts on Large.)
+export const settings: Record<Field, boolean> = { stable_updates: true, usage_stats: true, large_size: true }
 
 // A path as a file URL, percent-encoded a segment at a time so nothing in the
 // name can close an attribute. A Windows drive path C:/x needs file:///C:/x.
@@ -4888,7 +5207,7 @@ export const earlierNo = (consent: unknown, statsOff: unknown, updatesOff: unkno
 }
 
 // Reads the saved settings once per plugin load. A reload starts with the
-// defaults in memory, and without this pictures would be laid out as Standard
+// defaults in memory, and without this pictures would be laid out as Large
 // until the next session start.
 let hasLoadedSettings = false
 export async function ensureSettings($: EngineInterface) {
@@ -4912,8 +5231,8 @@ async function switchSetting($: EngineInterface, field: Field, value: boolean) {
   await $.store.set('settings', { ...settings })
   // The profile keeps the install's current choice of update channel.
   if (field === 'stable_updates') track('settings_changed', { $set: { update_channel: value ? 'stable' : 'latest' } })
-  if (field === 'standard_size') {
-    track('settings_changed', { $set: { picture_size: value ? 'standard' : 'large' } })
+  if (field === 'large_size') {
+    track('settings_changed', { $set: { picture_size: value ? 'large' : 'medium' } })
     // Players already on screen redraw at the new size.
     redraw($)
   }
@@ -5405,7 +5724,7 @@ export function setUp($: EngineInterface): Promise<void> {
     if (picked && picked.exitCode === 0 && picked.stdout.trim().startsWith('/')) state.TMP = picked.stdout.trim()
     // A login shell finds ffmpeg where the person's profile puts it; one that
     // hangs gets five seconds, then a plain shell and the usual places.
-    const where = 'echo "home=$HOME"; echo "ff=$(command -v ffmpeg)"; echo "fp=$(command -v ffprobe)"; echo "fy=$(command -v ffplay)"; echo "cl=$(command -v claude)"; echo "os=$(uname -s)"; echo "ch=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || { p=; for a in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac*/*.app/Contents/MacOS/* "/Applications/Chromium.app/Contents/MacOS/Chromium" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "$HOME"/AppData/Local/ms-playwright/chromium-*/chrome-win*/chrome.exe "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" "/c/Program Files/Google/Chrome/Application/chrome.exe" "$HOME"/AppData/Local/Google/Chrome/Application/chrome.exe "/c/Program Files/Microsoft/Edge/Application/msedge.exe" "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/AppData/Local/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell.exe; do [ -f "$a" ] && [ -x "$a" ] && p=$a; done; echo "$p"; })"; echo "pp=$(command -v pdftoppm)"; echo "pi=$(command -v pdfinfo)"'
+    const where = 'echo "home=$HOME"; echo "ff=$(command -v ffmpeg)"; echo "fp=$(command -v ffprobe)"; echo "fy=$(command -v ffplay)"; echo "cl=$(command -v claude)"; echo "os=$(uname -s)"; echo "ch=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || command -v microsoft-edge || command -v microsoft-edge-stable || { p=; for a in "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome "$HOME"/Library/Caches/ms-playwright/chromium-*/chrome-mac*/*.app/Contents/MacOS/* "/Applications/Chromium.app/Contents/MacOS/Chromium" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "$HOME"/AppData/Local/ms-playwright/chromium-*/chrome-win*/chrome.exe "/c/Program Files (x86)/Google/Chrome/Application/chrome.exe" "/c/Program Files/Google/Chrome/Application/chrome.exe" "$HOME"/AppData/Local/Google/Chrome/Application/chrome.exe "/c/Program Files/Microsoft/Edge/Application/msedge.exe" "/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" "$HOME"/.cache/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell "$HOME"/AppData/Local/ms-playwright/chromium_headless_shell-*/chrome-*/*headless*shell.exe; do [ -f "$a" ] && [ -x "$a" ] && p=$a; done; echo "$p"; })"; echo "pp=$(command -v pdftoppm)"; echo "pi=$(command -v pdfinfo)"'
     const run = (flag: string) => tryRun(['sh', flag, where], { timeoutMs: 5000 })
     const login = await run('-lc')
     const env = (login?.stdout.includes('os=') ? login : await run('-c')) ?? { stdout: '', stderr: '', exitCode: 1 }
@@ -5437,7 +5756,9 @@ export function setUp($: EngineInterface): Promise<void> {
     // for Testing 1234 never wrote one on macOS and hung. It opens no window,
     // so Open page uses the default browser. With none, the install notice
     // shows instead of a failed render.
-    state.chrome = got('ch')
+    // SHOW_YOUR_WORK_BROWSER names another Chromium-based browser, by full path.
+    const chosen = ((await Promise.resolve().then(() => $.env.get('SHOW_YOUR_WORK_BROWSER')).catch(() => '')) ?? '').trim().replace(/^~(?=\/)/, state.home)
+    state.chrome = chosen && (await exists($, chosen)) ? chosen : got('ch')
     state.pdftoppm = got('pp') || (state.isMac ? '/opt/homebrew/bin/pdftoppm' : '')
     state.pdfinfo = got('pi') || (state.isMac ? '/opt/homebrew/bin/pdfinfo' : '')
     state.hasVideoTools = false
@@ -5526,9 +5847,32 @@ const TOOL_INPUT = {
 }
 
 // A picture needs no timed checks, play button or custom list heading.
-const IMAGE_INPUT = {
+const PICTURE_INPUT = {
   ...TOOL_INPUT,
   properties: Object.fromEntries(Object.entries(TOOL_INPUT.properties).filter(([k]) => !['checks', 'compare_checks', 'changes_title'].includes(k))),
+}
+
+const IMAGE_INPUT = {
+  ...PICTURE_INPUT,
+  properties: {
+    ...PICTURE_INPUT.properties,
+    screens: {
+      type: 'array',
+      description: 'Several screenshots in one window, stepped through, used in place of path: { path, title?, compare? }',
+      items: { type: 'object', properties: { path: { type: 'string' }, title: { type: 'string' }, compare: { type: 'string' } }, required: ['path'] },
+    },
+  },
+  required: [],
+}
+
+// One more screen of a window, kept and cut like the first.
+async function prepareScreen($: EngineInterface, screen: Screen, label: string | undefined): Promise<Shown> {
+  const path = await locate($, screen.path)
+  if (!MEDIA.test(path) || VIDEO.test(path)) throw new Error(`not an image: ${path}`)
+  const kept = await storeVersion($, path, screen.title ?? '', screen.title, undefined).catch(() => ({ real: path, copy: path }))
+  const shown: Shown = { ...(await prepare($, kept.copy, screen.title ?? path.split('/').pop())), origin: kept.real }
+  if (screen.compare) shown.compare = { ...(await prepare($, await locate($, screen.compare), label ?? 'Original')), label }
+  return screenOnly(await splitTall($, shown))
 }
 
 export const register: Register = on => {
@@ -5632,16 +5976,16 @@ export const register: Register = on => {
     })
     await $.tool.register({
       name: 'show_document',
-      description: `Shows a local document inline in the terminal, as pages the person can turn through. Accepts PDF, Markdown (.md or .markdown) and Mermaid (.mmd or .mermaid); Mermaid fenced blocks in Markdown become diagrams. Use it when the user asks to see or read a report, a PDF, a Markdown document or a diagram you wrote. The person sees the pages; you do not. Pass path and an optional title. There is no playback: Previous/Next turn pages. PDF needs poppler (pdftoppm, pdfinfo); Markdown and Mermaid also need Chrome or Chromium, with Mermaid shipped offline. ${SCRATCH_NOTE}`,
-      inputSchema: IMAGE_INPUT,
+      description: `Shows a local document inline in the terminal, as pages the person can turn through. Accepts PDF, Markdown (.md or .markdown) and Mermaid (.mmd or .mermaid); Mermaid fenced blocks in Markdown become diagrams. Use it when the user asks to see or read a report, a PDF, a Markdown document or a diagram you wrote. The person sees the pages; you do not. Pass path and an optional title. There is no playback: Previous/Next turn pages. PDF needs poppler (pdftoppm, pdfinfo); Markdown and Mermaid also need Chrome or Chromium except on macOS, with Mermaid shipped offline. ${SCRATCH_NOTE}`,
+      inputSchema: PICTURE_INPUT,
       isDeferred: false,
     })
     // Only with a browser to render pages: without one, Claude screenshots
     // with Playwright and uses show_image.
-    if (state.chrome) await $.tool.register({
+    if (canRender()) await $.tool.register({
       name: 'show_html',
-      description: 'Shows a local HTML file as a static preview inline in the terminal, using Chrome or Chromium. Accepts .html and .htm files. The preview is a fixed 1280 by 800 viewport, not an interactive page: scrolling, forms and sound work only after the person chooses Open page in their browser. Use it for HTML reports, page designs and small artifacts you have made. Pass path and an optional title; changes, summary and previous work as for show_image. No URL navigation. The file may execute scripts while Chrome renders it; use only pages you intend to render. The person sees the preview; you do not.',
-      inputSchema: IMAGE_INPUT,
+      description: 'Shows a local HTML file as a static preview inline in the terminal. Accepts .html and .htm files. The preview is a fixed 1280 by 800 viewport, not an interactive page: scrolling, forms and sound work only after the person chooses Open page in their browser. Use it for HTML reports, page designs and small artifacts you have made. Pass path and an optional title; changes, summary and previous work as for show_image. No URL navigation. The file may execute scripts while it renders; use only pages you intend to render. The person sees the preview; you do not.',
+      inputSchema: PICTURE_INPUT,
       isDeferred: false,
     })
     await $.tool.register({
@@ -5654,7 +5998,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'show_image',
       description:
-        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
+        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nFor a page longer than the screen, or a flow over several, capture one viewport at a time and pass the files together as \`screens\`, not one full-page screenshot.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
       inputSchema: IMAGE_INPUT,
       isDeferred: false,
     })
@@ -5717,7 +6061,7 @@ export const register: Register = on => {
     }
     if (!arg) return { text: 'Usage: /img <path>' }
     try {
-      const shown = await prepare($, arg)
+      const shown = await splitTall($, await prepare($, arg))
       // Drawn in the chat, in this command's own row, by the CommandOutput hook.
       const id = keyOf(`${arg}|${await $.clock.now()}`).slice(0, 10)
       shownById.set(id, shown)
@@ -5797,8 +6141,15 @@ export const register: Register = on => {
   on('tool.call', { tool: /^mcp__show-your-work__show_(image|video|html|audio|document)$/ }, async ($, e) => {
     const input = { ...e } as unknown as {
       path?: string; title?: string; change?: string; pr?: string; changes?: KeyChange[]; summary?: Summary[]; url?: string; checks?: Check[]
-      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; previous?: string; changes_title?: string
+      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string
     }
+    const screens = screensOf(input.screens)
+    if (!input.path && screens[0]) {
+      input.path = screens[0].path
+      input.compare ??= screens[0].compare
+    }
+    const more = screens.filter(s => s.path !== input.path)
+    const firstTitle = screens.find(s => s.path === input.path)?.title
     if (!input.path) return { deny: 'A path is needed.' }
     await setUp($)
     // The history's copy of a file that then can't be shown goes again.
@@ -5871,7 +6222,18 @@ export const register: Register = on => {
       }
       if (!shown.frames && kept.copy !== kept.real)
         remember(kept.copy, { kind: shown.kind, path: shown.path, source: shown.source, width: shown.width, height: shown.height, title: 'Original', generation: shown.generation })
-      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`
+      Object.assign(shown, await splitTall($, shown))
+      if (more.length) {
+        if (shown.kind !== 'image') throw new Error(`not an image: ${input.path}`)
+        const titled = (s: Shown, name = s.title): Shown => ({ ...s, title: input.title ? `${input.title} · ${name}` : name })
+        shown.screens = [
+          titled(screenOnly(shown), firstTitle ?? input.path.split('/').pop()),
+          ...(await Promise.all(more.map(s => prepareScreen($, s, input.compare_label)))).map(s => titled(s)),
+        ]
+      }
+      const places = placesOf(shown).length
+      const inParts = places > (shown.screens?.length ?? 1) ? `, in ${places} parts` : ''
+      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.screens ? `${shown.screens.length} screens` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`}${inParts}`
       const checks = [...(shown.checks ?? []), ...(shown.compare?.checks ?? [])]
       track(shown.frames ? 'video_shown' : 'image_shown', {
         format: (input.path.match(/\.([a-z0-9]+)$/i)?.[1] ?? 'none').toLowerCase().slice(0, 5),
@@ -5957,7 +6319,7 @@ export const register: Register = on => {
       await ensureSettings($)
       const shown = await shownOf($, props.output)
       if (!shown) return next(e)
-      view = atStep(shown, e.requestId)
+      view = atPlace(shown, e.requestId)
       tree = await Viewer($, e, view, e.requestId, false, e.viewport)
       drawn.set(e.requestId, { key, tree, view })
       if (kept?.view === undefined) noteDrawn(e.requestId, view.width, view.height)
@@ -5980,7 +6342,7 @@ export const register: Register = on => {
     const shown = await read($, current)
     if (!shown) return <Text dimColor>Nothing to show yet. Run /img path/to/file</Text>
 
-    return Viewer($, e, atStep(shown, PANE), PANE, true, paneSize(e.viewport, e.props as PaneProps))
+    return Viewer($, e, atPlace(shown, PANE), PANE, true, paneSize(e.viewport, e.props as PaneProps))
   })
 
   on('command.run', { command: 'show-your-work' }, async ($, invoked) => {
@@ -6038,7 +6400,7 @@ export const register: Register = on => {
       }
       const one = player(e.requestId)
       if (row.onScreen === null && one.timer) stop($, e.requestId)
-      return Viewer($, e, atStep(shown, e.requestId), e.requestId, false, e.viewport)
+      return Viewer($, e, atPlace(shown, e.requestId), e.requestId, false, e.viewport)
     }
     if (row.command !== PLUGIN) return next(e)
     if (/^tour$/i.test(row.args?.trim() ?? '') || (row.text ?? '').includes(TOUR_TEXT)) {
@@ -6075,7 +6437,7 @@ export const register: Register = on => {
 function hintNow() {
   // HTML pages are named only when a browser to render them was found.
   const audio = " When the user asks to hear something, or you've made audio, play it with show_audio (MP3 or WAV). When the user asks to see or read a report, PDF, Markdown document or Mermaid diagram, show it with show_document (PDF, MD or MMD); the person can turn its pages."
-  if (state.canImage && !state.chrome) return `This terminal shows pictures, videos, audio and documents inline. After visual work, screenshot or record it and show it with show_image or show_video before you say you're done, instead of telling the user to open a file or localhost. For a UI fix, show before and after.${audio}`
+  if (state.canImage && !canRender()) return `This terminal shows pictures, videos, audio and documents inline. After visual work, screenshot or record it and show it with show_image or show_video before you say you're done, instead of telling the user to open a file or localhost. For a UI fix, show before and after.${audio}`
   if (state.canImage) return `This terminal shows pictures, videos, HTML pages, audio and documents inline. After visual work, show it instead of telling the user to open a file or localhost: an image or screenshot with show_image, a recording with show_video, an HTML file with show_html, each before you say you're done. For a UI fix, show before and after.${audio}`
   const why = cantDraw(state.drawCause, 'it', 'picture', state.sessionId).claude.replace(/, so the person saw a notice instead of it\./, '.')
   return `show-your-work: pictures, videos, HTML pages, audio and documents can't draw in this session (${why}) Anything shown with show_image, show_video, show_html, show_audio or show_document was not seen: the person saw a notice instead. Don't say they saw it.`

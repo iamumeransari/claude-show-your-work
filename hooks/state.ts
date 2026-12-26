@@ -109,11 +109,13 @@ export const state = {
 export const SETTINGS = [
   { field: 'stable_updates', title: 'Updates', options: ['Stable releases', 'Latest'], text: 'Automatically install plugin updates from GitHub' },
   { field: 'usage_stats', title: 'Usage data', options: ['Share anonymously', "Don't share"], text: 'Helps fix bugs and improve the product experience. No sensitive data is ever shared' },
-  { field: 'standard_size', title: 'Picture size', options: ['Standard', 'Large'], text: 'Large shows pictures and videos one and a half times bigger' },
+  { field: 'large_size', title: 'Picture size', options: ['Large', 'Medium'], text: 'Large shows pictures and videos one and a half times bigger' },
 ] as const
 export type Field = (typeof SETTINGS)[number]['field']
 // Each switch is true on its first option, the default.
-export const settings: Record<Field, boolean> = { stable_updates: true, usage_stats: true, standard_size: true }
+// (Before 1.3.0 the size was `standard_size`, saved with every other choice even
+// when nobody picked it, so it isn't read: everyone starts on Large.)
+export const settings: Record<Field, boolean> = { stable_updates: true, usage_stats: true, large_size: true }
 
 // A path as a file URL, percent-encoded a segment at a time so nothing in the
 // name can close an attribute. A Windows drive path C:/x needs file:///C:/x.

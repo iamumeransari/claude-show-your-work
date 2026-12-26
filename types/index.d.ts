@@ -16,6 +16,12 @@ export type Summary = { label: string; ok: boolean; passed?: number; total?: num
 // buttons over the whole picture was tried: it erases the picture.)
 export type Overlay = 'center' | 'none'
 
+/** A picture kept as a file, and its size in pixels. */
+export type Part = { path: string; width: number; height: number }
+export type Cut = { top: number; bottom: number }
+/** Where a tall picture is cut, in pixels of one `width` wide, and how wide its parts are made. */
+export type Split = { cuts: Cut[]; width: number; wide: number }
+
 export type Shown = {
   kind?: 'image' | 'video' | 'audio' | 'document'
   // the PNG the terminal draws (a video's first frame)
@@ -64,6 +70,11 @@ export type Shown = {
   pages?: { dir: string; count: number; pdf: string }
   /** The printed page of a Markdown or Mermaid document, to open live. */
   documentOpen?: string
+  /** A picture much taller than a screen, at its own size, and where it is cut. */
+  whole?: Part
+  split?: Split
+  /** Several pictures in one window, stepped through. */
+  screens?: Shown[]
 }
 
 declare module 'claude-code' {

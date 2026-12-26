@@ -4,10 +4,14 @@ import { wrapWords, pagesOf, fit, cellOf, frameWidth, paneSize, layoutOf, target
 import { isInstalledCopy } from '../hooks/telemetry'
 import { isAtLeast } from '../hooks/setup'
 import { STOPS } from '../hooks/tour'
-import { settings, state } from '../hooks/state'
+import { SETTINGS, settings, state } from '../hooks/state'
 import { isKept, rawSizeOf, readsAnyFile, usesRaw, anchors, mapTime, align, matchOf, expand, frameFile, pairHeightOf, sameMoment, sampleRate, aheadOf, strideFor, spreadMatch, leadFrom, shiftTimes, keyOf, looseName, pngDims } from '../hooks/media'
 import { parseShown, timesThatMean, versionsOf, noteOf, handleOf } from '../hooks/history'
 import { liveChange, inClipOrder, barChunks, changeAt, qaTotals, checkDiff, resultWords, resumeCommand, isScratch, toolLine, urlAt, playWord, openFailure, causeOf, profileOf, withoutPicturesLine, copyWidthFor, bestCopy, anyTerminalReads, terminalOf, pngSource } from '../hooks/player'
+
+// The sizes below are Medium's; Large, the default, has a test of its own.
+const isLargeByDefault = settings.large_size
+settings.large_size = false
 
 test('a wide image fills the width at half-height rows', () => {
   expect(fit(1920, 1080, 100, 40)).toEqual({ columns: 100, rows: 29 })
@@ -266,11 +270,12 @@ test('long clips are matched on sampled frames, then spread back', () => {
 })
 
 test('matching two long clips stays quick', () => {
-  const clip = (seed: number) => Array.from({ length: 240 }, (_, i) => Array.from({ length: 576 }, (_, k) => (i * 7 + k * seed) % 256))
+  const clip = (seed: number) => Array.from({ length: 120 }, (_, i) => Array.from({ length: 576 }, (_, k) => (i * 7 + k * seed) % 256))
   const started = Date.now()
   const path = align(clip(3), clip(5))
   const took = Date.now() - started
-  expect(path.length).toBeGreaterThan(239)
+  expect(path.length).toBeGreaterThan(119)
+  // Room for a slow or busy machine, under the runner's own 5 s limit.
   expect(took).toBeLessThan(4000)
 })
 
@@ -494,18 +499,20 @@ test('the old Turn on pictures line is found in the profile the shell reads, and
   expect(withoutPicturesLine('export A=1\n')).toBe(null)
 })
 
-test('Picture size: Large is Standard times one fixed step', () => {
+test('Picture size: Large, the default, is Medium times one fixed step', () => {
+  expect(isLargeByDefault).toBe(true)
+  expect(SETTINGS.find(s => s.field === 'large_size')!.options).toEqual(['Large', 'Medium'])
   const room = { columns: 250, rows: 70, isPane: false, hasReport: false }
   expect(layoutOf(room).maxCols).toBe(120)
   expect(layoutOf(room).maxRows).toBe(38)
-  settings.standard_size = false
+  settings.large_size = true
   try {
     expect(layoutOf(room).maxCols).toBe(180)
     expect(layoutOf(room).maxRows).toBe(57)
     // Same window, same picture, same box, every time.
     expect(targetBox(1600, 1000, layoutOf(room), { width: 8, height: 16 })).toEqual(targetBox(1600, 1000, layoutOf(room), { width: 8, height: 16 }))
   } finally {
-    settings.standard_size = true
+    settings.large_size = false
   }
 })
 

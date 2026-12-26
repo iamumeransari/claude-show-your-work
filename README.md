@@ -22,7 +22,7 @@ Run these two commands in Claude Code:
 /plugin install show-your-work@iamumeransari
 ```
 
-It supports Ghostty and kitty, on macOS and Linux, with Claude Code 2.1.286 or later. Videos and audio also need ffmpeg: install it with your package manager (`brew install ffmpeg` on macOS), or ask Claude to install it. HTML pages need Chrome, Chromium or Playwright's browser, and PDFs need poppler (`brew install poppler`).
+It supports Ghostty and kitty, on macOS and Linux, with Claude Code 2.1.286 or later. Videos and audio also need ffmpeg: install it with your package manager (`brew install ffmpeg` on macOS), or ask Claude to install it. HTML pages and Markdown need Chrome, Chromium or Playwright's browser on Linux; macOS draws them itself when none is installed. To use another Chromium-based browser, set `SHOW_YOUR_WORK_BROWSER` to its full path. PDFs need poppler (`brew install poppler`).
 
 When the install finishes, a short onboarding shows you around. Run `/show-your-work` at any time to change your settings.
 
@@ -57,6 +57,8 @@ Whatever Claude designs, you see it right in the chat: landing pages, app screen
 - **Compare Directions:** Several concepts show together, so you can pick one at a glance instead of opening files one by one.
 - **Every Version Kept:** Each new version lands in the same player, and History lets you step back through every earlier draft.
 - **Before and After:** Switch between the old and new design, or put them side by side, to see exactly what changed.
+- **Long Pages:** A tall page is cut into screen-sized parts you can read, with a small overview that shows where each part sits.
+- **Several Screens:** The steps of a flow, or one page at several sizes, open in one window you step through.
 
 ### Video
 
@@ -197,7 +199,7 @@ You choose whether to share anonymous usage data. You can make that choice durin
 
 Here's everything the plugin does on your computer, so you know exactly what you're installing. Your pictures and videos never leave your machine.
 
-To get pictures and videos ready, it uses `ffmpeg` and `ffprobe` (turning a video into frames and reading its length) and, on macOS, `sips` (converting a picture to PNG). When you play a video with sound, `ffplay` (part of ffmpeg) plays its sound, and on macOS `osascript` reads how long your speakers or headphones take to play it, so the picture waits for the sound. When you press View, Show in Finder or Save to Downloads, it opens the file with `open` on macOS or `xdg-open` on Linux. On macOS, `mdfind` helps `/img` find an image you pasted. To show an HTML page or a Markdown or Mermaid document, it renders it in a hidden Chrome or Chromium with a throwaway profile (never your logins); for PDFs it uses poppler's `pdftoppm` and `pdfinfo`.
+To get pictures and videos ready, it uses `ffmpeg` and `ffprobe` (turning a video into frames and reading its length) and, on macOS, `sips` (converting a picture to PNG). With no Chrome on a Mac, `osascript` draws HTML pages and Markdown with macOS's own WebKit, in a window that never appears. When you play a video with sound, `ffplay` (part of ffmpeg) plays its sound, and on macOS `osascript` reads how long your speakers or headphones take to play it, so the picture waits for the sound. When you press View, Show in Finder or Save to Downloads, it opens the file with `open` on macOS or `xdg-open` on Linux. On macOS, `mdfind` helps `/img` find an image you pasted. To show an HTML page or a Markdown or Mermaid document, it renders it in a hidden Chrome or Chromium with a throwaway profile (never your logins); for PDFs it uses poppler's `pdftoppm` and `pdfinfo`.
 
 A few short scripts run with `sh` and `perl`. They find `ffmpeg` and your home folder, read the terminal's cell size so pictures fit, tidy the plugin's temp folder, open a viewer on Linux, and switch between the Stable and Latest channels. It also uses `cp`, `mkdir`, `rm`, `cat` and `touch` for its own temp files, and `claude plugin` to install its own updates from this repository, at most once a day. You can turn updates off. The updater will be turned off after the plugin moves to the Claude Code plugin directory, which keeps it up to date instead.
 
@@ -248,6 +250,18 @@ The plugin gives Claude five tools: `show_image`, `show_video`, `show_html` (a s
   "summary": [                      // the test results, at most three lines
     { "label": "Billing: toggle works", "ok": true, "passed": 1, "total": 1 },
     { "label": "Layout: plans, buttons", "ok": true, "passed": 3, "total": 3 }
+  ]
+}
+```
+
+For several screenshots in one window, `show_image` takes `screens` in place of `path`:
+
+```jsonc
+{
+  "title": "Sign-up",
+  "screens": [
+    { "path": "qa/form.png", "title": "Form", "compare": "qa/form-before.png" },
+    { "path": "qa/done.png", "title": "Done" }
   ]
 }
 ```

@@ -25,7 +25,7 @@ How a picture or video gets from Claude's tool call to the terminal, and which m
 ## A tool call, end to end
 
 1. **Claude calls `show_image` or `show_video`** with a path, and optionally a title, changes, checks, a `compare` file and a `previous` version.
-2. **`tool.call` hook** (`register.tsx`): finds the file (`locate`), refuses anything that isn't a picture or video, and copies it into the version history (`storeVersion`, `history.ts`), linked to the version before it.
+2. **`tool.call` hook** (`register.tsx`): finds the file (`locate`), refuses anything that isn't a picture or video, and copies it into the version history (`storeVersion`, `history.ts`), linked to the version before it. If Claude Code refuses to run a program on the file before the call is allowed, the call goes through the permission check and the `tool.run` hook does the same work.
 3. **Preparing** (`prepare`, `media.ts`): a picture becomes a PNG at the width the player needs. A video shows as soon as its first frame is decoded; the first 2 s follow, and the rest are decoded as it plays. A compare file is prepared the same way, and two videos get their matching moments lined up (`anchors`).
 4. **The result** goes back to Claude as a line of text plus a marker holding the prepared item. Claude never receives the picture, so showing it costs no tokens.
 5. **`ui.render` for the `ToolResult`** (`register.tsx`): reads the marker (`shownOf`) and draws the `Viewer` (`player.tsx`). An unchanged player hands back its last drawing, and a picture scrolled back into view is only re-sent if the terminal may have dropped it.

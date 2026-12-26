@@ -11,7 +11,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-Run validate and test on the oldest supported Claude Code too (2.1.286): `npm i --prefix <dir> @anthropic-ai/claude-code@2.1.286` and call `<dir>/node_modules/@anthropic-ai/claude-code-darwin-arm64/claude`. Loader rules differ by version, so a change that passes on the newest can fail to load on older ones.
+Run validate and test on the oldest supported Claude Code too (2.1.326): `npm i --prefix <dir> @anthropic-ai/claude-code@2.1.326` and call `<dir>/node_modules/@anthropic-ai/claude-code-darwin-arm64/claude`. Loader rules differ by version, so a change that passes on the newest can fail to load on older ones.
 
 Note `npx -p typescript tsc`: a bare `npx tsc` runs an unrelated package.
 

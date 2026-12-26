@@ -31,6 +31,6 @@ Before changing an area, read its notes in `docs/technical/`:
 - `known-issues.md`: what's broken or unproven right now, and what was fixed and why. Read it before touching sizing, resizing or playback.
 - `testing-and-debugging.md`: the checks, the test harness and its quirks, proving a change leaves behaviour alone, a headless terminal, and checking on screen
 
-A change is done when `node tools/bundle.mjs` has been run, `node --test tools/bundle.test.mjs`, `npx -p typescript tsc -p .`, the Biome lint (see `testing-and-debugging.md`), `claude plugin validate .` and `claude plugin test .` pass on the newest Claude Code and on 2.1.286, and anything visual has been looked at on screen in a normal (not background) Ghostty session. The tests can't see whether a picture draws.
+A change is done when `node tools/bundle.mjs` has been run, `node --test tools/bundle.test.mjs`, `npx -p typescript tsc -p .`, the Biome lint (see `testing-and-debugging.md`), `claude plugin validate .` and `claude plugin test .` pass on the newest Claude Code and on 2.1.326, and anything visual has been looked at on screen in a normal (not background) Ghostty session. The tests can't see whether a picture draws.
 
 When you learn something new about the engine, a terminal or the test harness, add it to the right file in `docs/technical/`.

@@ -60,6 +60,15 @@ test('a page twice a desktop screen splits, and a long phone page splits by phon
   expect(phone.length).toBe(4)
 })
 
+test('a portrait app screenshot at an off width is one screen, not a long page', () => {
+  // ~900-wide product screenshot, not a known phone width. It used to fall
+  // through to the desktop rule and be sliced; now it stays whole.
+  expect(planCuts(900, 1700, gapsOf(page(1700), COLUMNS))).toEqual([])
+  expect(planCuts(1024, 2000, gapsOf(page(2000), COLUMNS))).toEqual([])
+  // A genuinely long scroll at that width still splits.
+  expect(planCuts(900, 4000, gapsOf(page(4000), COLUMNS)).length).toBeGreaterThan(1)
+})
+
 test('the same cuts land at the same places on a side of another width', () => {
   expect(scaleCuts([{ top: 0, bottom: 800 }, { top: 800, bottom: 1600 }], 1280, 2560)).toEqual([{ top: 0, bottom: 1600 }, { top: 1600, bottom: 3200 }])
 })

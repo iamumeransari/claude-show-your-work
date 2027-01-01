@@ -84,7 +84,11 @@ test('parts cleared from the temp folder are cut again, not called expired', asy
 })
 
 test('screens are read from paths, objects or JSON text', () => {
-  expect(screensOf(['/a.png', { path: '/b.png', title: 'Phone', compare: '/c.png' }, 3, null])).toEqual([{ path: '/a.png', title: undefined, compare: undefined }, { path: '/b.png', title: 'Phone', compare: '/c.png' }])
+  expect(screensOf(['/a.png', { path: '/b.png', title: 'Phone', compare: '/c.png' }, 3, null])).toEqual([{ path: '/a.png', title: undefined, compare: undefined, whole: undefined }, { path: '/b.png', title: 'Phone', compare: '/c.png', whole: undefined }])
   expect(screensOf('["/a.png"]').map(s => s.path)).toEqual(['/a.png'])
   expect(screensOf(undefined)).toEqual([])
+})
+
+test('a screen can ask to be kept whole (#45)', () => {
+  expect(screensOf([{ path: '/a.png', whole: true }, { path: '/b.png', whole: false }])).toEqual([{ path: '/a.png', title: undefined, compare: undefined, whole: true }, { path: '/b.png', title: undefined, compare: undefined, whole: undefined }])
 })

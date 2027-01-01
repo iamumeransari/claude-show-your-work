@@ -20,7 +20,17 @@ const isPhone = (width: number) => width <= 500 || PHONE_WIDTHS.has(width)
 // at an unusual width used to miss the phone list, fall through to the desktop
 // rule, and get sliced like a long page even though they are one screen.
 const DEVICE_MAX = 1200
-const isSingleScreen = (width: number, height: number) => height <= width * (width <= DEVICE_MAX ? 2.6 : 1.5)
+// Standard tall phone screen shapes, 16:9 through 21:9. A real phone screenshot
+// lands on one of these; a web page almost never does. So a portrait capture on
+// one of these shapes is one screen at any device-class width: an Android
+// screenshot at 1440, a common desktop width, stays whole, while a 1440-wide
+// page still splits (#45).
+const DEVICE_RATIOS = [16 / 9, 18 / 9, 18.5 / 9, 19 / 9, 19.5 / 9, 20 / 9, 21 / 9]
+const DEVICE_WIDTH_MAX = 2048
+const isDeviceScreen = (width: number, height: number) =>
+  width <= DEVICE_WIDTH_MAX && height >= width && DEVICE_RATIOS.some(r => Math.abs(height / width - r) <= 0.01)
+const isSingleScreen = (width: number, height: number) =>
+  isDeviceScreen(width, height) || height <= width * (width <= DEVICE_MAX ? 2.6 : 1.5)
 
 // The height of the screen a page this wide was taken on.
 export const screenHeight = (width: number) => Math.round(width * (isPhone(width) ? 2.17 : 0.625))

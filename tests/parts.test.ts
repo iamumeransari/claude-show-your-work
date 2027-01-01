@@ -69,6 +69,21 @@ test('a portrait app screenshot at an off width is one screen, not a long page',
   expect(planCuts(900, 4000, gapsOf(page(4000), COLUMNS)).length).toBeGreaterThan(1)
 })
 
+test('a 1440-wide phone screenshot stays whole, a 1440-wide page still splits (#45)', () => {
+  // Android screenshots at device shapes (16:9 to 21:9). 1440 isn't a phone
+  // width and is a common desktop width, so they used to be sliced like a page.
+  expect(planCuts(1440, 2560, gapsOf(page(2560), COLUMNS))).toEqual([]) // 16:9
+  expect(planCuts(1440, 2960, gapsOf(page(2960), COLUMNS))).toEqual([]) // 18.5:9
+  expect(planCuts(1440, 3040, gapsOf(page(3040), COLUMNS))).toEqual([]) // 19:9
+  expect(planCuts(1440, 3120, gapsOf(page(3120), COLUMNS))).toEqual([]) // 19.5:9
+  expect(planCuts(1440, 3200, gapsOf(page(3200), COLUMNS))).toEqual([]) // 20:9
+  // A contact sheet a little taller than one phone, but within a device width.
+  expect(planCuts(1116, 2700, gapsOf(page(2700), COLUMNS))).toEqual([])
+  // A real 1440-wide web page, not on a device shape, still splits.
+  expect(planCuts(1440, 4600, gapsOf(page(4600), COLUMNS)).length).toBeGreaterThan(1)
+  expect(planCuts(1440, 3000, gapsOf(page(3000), COLUMNS)).length).toBeGreaterThan(1)
+})
+
 test('the same cuts land at the same places on a side of another width', () => {
   expect(scaleCuts([{ top: 0, bottom: 800 }, { top: 800, bottom: 1600 }], 1280, 2560)).toEqual([{ top: 0, bottom: 1600 }, { top: 1600, bottom: 3200 }])
 })

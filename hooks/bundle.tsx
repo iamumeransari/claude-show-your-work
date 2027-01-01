@@ -675,7 +675,17 @@ const isPhone = (width: number) => width <= 500 || PHONE_WIDTHS.has(width)
 // at an unusual width used to miss the phone list, fall through to the desktop
 // rule, and get sliced like a long page even though they are one screen.
 const DEVICE_MAX = 1200
-const isSingleScreen = (width: number, height: number) => height <= width * (width <= DEVICE_MAX ? 2.6 : 1.5)
+// Standard tall phone screen shapes, 16:9 through 21:9. A real phone screenshot
+// lands on one of these; a web page almost never does. So a portrait capture on
+// one of these shapes is one screen at any device-class width: an Android
+// screenshot at 1440, a common desktop width, stays whole, while a 1440-wide
+// page still splits (#45).
+const DEVICE_RATIOS = [16 / 9, 18 / 9, 18.5 / 9, 19 / 9, 19.5 / 9, 20 / 9, 21 / 9]
+const DEVICE_WIDTH_MAX = 2048
+const isDeviceScreen = (width: number, height: number) =>
+  width <= DEVICE_WIDTH_MAX && height >= width && DEVICE_RATIOS.some(r => Math.abs(height / width - r) <= 0.01)
+const isSingleScreen = (width: number, height: number) =>
+  isDeviceScreen(width, height) || height <= width * (width <= DEVICE_MAX ? 2.6 : 1.5)
 
 // The height of the screen a page this wide was taken on.
 export const screenHeight = (width: number) => Math.round(width * (isPhone(width) ? 2.17 : 0.625))
@@ -2395,9 +2405,11 @@ export function cutParts($: EngineInterface, side: Shown, plan: Split): Promise<
 
 // A tall page and its before side, cut at the same places. Anything else, and
 // a page that can't be cut, comes back as it was.
-export async function splitTall($: EngineInterface, shown: Shown): Promise<Shown> {
+export async function splitTall($: EngineInterface, shown: Shown, keepWhole = false): Promise<Shown> {
   const before = shown.compare
-  if (shown.kind !== 'image' || (before && before.kind !== 'image')) return shown
+  // `whole` on the call keeps a tall picture in one piece, for a phone
+  // screenshot or contact sheet the shape rules would otherwise slice (#45).
+  if (keepWhole || shown.kind !== 'image' || (before && before.kind !== 'image')) return shown
   const ours = wholeOf(shown), theirs = before && wholeOf(before)
   const end = theirs ? Math.round((theirs.height * ours.width) / theirs.width) : 0
   const height = Math.max(ours.height, end)
@@ -2429,17 +2441,18 @@ export function partOf(side: Shown, plan: Split, part: number): Shown {
 
 // Several screens as handed in: { path, title?, compare? } or bare paths, as
 // an array or the same array sent as JSON text.
-export type Screen = { path: string; title?: string; compare?: string }
+export type Screen = { path: string; title?: string; compare?: string; whole?: boolean }
 export function screensOf(value: unknown): Screen[] {
   if (typeof value === 'string') {
     try { return screensOf(JSON.parse(value)) } catch { return [] }
   }
   if (!Array.isArray(value)) return []
   const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+  const flag = (v: unknown) => (v === true ? true : undefined)
   return value.flatMap(v => {
     const one = (typeof v === 'string' ? { path: v } : v ?? {}) as Record<string, unknown>
     const path = text(one.path)
-    return path ? [{ path, title: text(one.title), compare: text(one.compare) }] : []
+    return path ? [{ path, title: text(one.title), compare: text(one.compare), whole: flag(one.whole) }] : []
   })
 }
 
@@ -5870,10 +5883,11 @@ const IMAGE_INPUT = {
   ...PICTURE_INPUT,
   properties: {
     ...PICTURE_INPUT.properties,
+    whole: { type: 'boolean', description: 'Keep a tall picture in one piece instead of cutting it into parts; for a phone screenshot or contact sheet' },
     screens: {
       type: 'array',
-      description: 'Several screenshots in one window, stepped through, used in place of path: { path, title?, compare? }',
-      items: { type: 'object', properties: { path: { type: 'string' }, title: { type: 'string' }, compare: { type: 'string' } }, required: ['path'] },
+      description: 'Several screenshots in one window, stepped through, used in place of path: { path, title?, compare?, whole? }',
+      items: { type: 'object', properties: { path: { type: 'string' }, title: { type: 'string' }, compare: { type: 'string' }, whole: { type: 'boolean' } }, required: ['path'] },
     },
   },
   required: [],
@@ -5886,7 +5900,7 @@ async function prepareScreen($: EngineInterface, screen: Screen, label: string |
   const kept = await storeVersion($, path, screen.title ?? '', screen.title, undefined).catch(() => ({ real: path, copy: path }))
   const shown: Shown = { ...(await prepare($, kept.copy, screen.title ?? path.split('/').pop())), origin: kept.real }
   if (screen.compare) shown.compare = { ...(await prepare($, await locate($, screen.compare), label ?? 'Original')), label }
-  return screenOnly(await splitTall($, shown))
+  return screenOnly(await splitTall($, shown, screen.whole))
 }
 
 // Shows one file for a show_* call. Null, only when canAsk: Claude Code won't run
@@ -5894,7 +5908,7 @@ async function prepareScreen($: EngineInterface, screen: Screen, label: string |
 async function serveShow($: EngineInterface, e: ToolCallInput, canAsk: boolean): Promise<{ result: string } | { deny: string } | null> {
   const input = { ...e } as unknown as {
     path?: string; title?: string; change?: string; pr?: string; changes?: KeyChange[]; summary?: Summary[]; url?: string; checks?: Check[]
-    compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string
+    compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string; whole?: boolean
   }
   const screens = screensOf(input.screens)
   if (!input.path && screens[0]) {
@@ -5902,7 +5916,8 @@ async function serveShow($: EngineInterface, e: ToolCallInput, canAsk: boolean):
     input.compare ??= screens[0].compare
   }
   const more = screens.filter(s => s.path !== input.path)
-  const firstTitle = screens.find(s => s.path === input.path)?.title
+  const first = screens.find(s => s.path === input.path)
+  const firstTitle = first?.title
   if (!input.path) return { deny: 'A path is needed.' }
   await setUp($)
   // The history's copy of a file that then can't be shown goes again.
@@ -5975,7 +5990,7 @@ async function serveShow($: EngineInterface, e: ToolCallInput, canAsk: boolean):
     }
     if (!shown.frames && kept.copy !== kept.real)
       remember(kept.copy, { kind: shown.kind, path: shown.path, source: shown.source, width: shown.width, height: shown.height, title: 'Original', generation: shown.generation })
-    Object.assign(shown, await splitTall($, shown))
+    Object.assign(shown, await splitTall($, shown, input.whole || first?.whole))
     if (more.length) {
       if (shown.kind !== 'image') throw new Error(`not an image: ${input.path}`)
       const titled = (s: Shown, name = s.title): Shown => ({ ...s, title: input.title ? `${input.title} · ${name}` : name })
@@ -6153,7 +6168,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'show_image',
       description:
-        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nFor a page longer than the screen, or a flow over several, capture one viewport at a time and pass the files together as \`screens\`, not one full-page screenshot.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
+        `Shows an image file to the user, inline in their terminal. Accepts PNG, JPEG, WebP, GIF and TIFF.\n\nUse it without being asked whenever you have made or changed something visual, before you say the work is done: screenshot a page or component with headless Playwright, or show a design concept, chart, slide or generated image. Do this instead of asking the user to open a file or a localhost URL. Don't use it when nothing visual changed.\n\nWhen the image shows work you changed, also pass \`changes\` (what you changed, a few words each) and \`compare\` (an image of the same view from before the change), so the user can switch between Original, Updated and Compare. Pass \`summary\` only for checks you actually ran. When you show a new version of something you showed earlier, pass \`previous\` with its #id so both stay in the same history.\n\nFor a page longer than the screen, or a flow over several, capture one viewport at a time and pass the files together as \`screens\`, not one full-page screenshot. A tall picture is shown in parts the user steps through; pass \`whole: true\` to keep one in a single piece, such as a phone screenshot or a contact sheet.\n\nThe image goes to the user's screen, not to you. Read the file yourself only if you need to check it.\n\n${SCRATCH_NOTE}`,
       inputSchema: IMAGE_INPUT,
       isDeferred: false,
     })

@@ -75,9 +75,11 @@ export function cutParts($: EngineInterface, side: Shown, plan: Split): Promise<
 
 // A tall page and its before side, cut at the same places. Anything else, and
 // a page that can't be cut, comes back as it was.
-export async function splitTall($: EngineInterface, shown: Shown): Promise<Shown> {
+export async function splitTall($: EngineInterface, shown: Shown, keepWhole = false): Promise<Shown> {
   const before = shown.compare
-  if (shown.kind !== 'image' || (before && before.kind !== 'image')) return shown
+  // `whole` on the call keeps a tall picture in one piece, for a phone
+  // screenshot or contact sheet the shape rules would otherwise slice (#45).
+  if (keepWhole || shown.kind !== 'image' || (before && before.kind !== 'image')) return shown
   const ours = wholeOf(shown), theirs = before && wholeOf(before)
   const end = theirs ? Math.round((theirs.height * ours.width) / theirs.width) : 0
   const height = Math.max(ours.height, end)
@@ -109,17 +111,18 @@ export function partOf(side: Shown, plan: Split, part: number): Shown {
 
 // Several screens as handed in: { path, title?, compare? } or bare paths, as
 // an array or the same array sent as JSON text.
-export type Screen = { path: string; title?: string; compare?: string }
+export type Screen = { path: string; title?: string; compare?: string; whole?: boolean }
 export function screensOf(value: unknown): Screen[] {
   if (typeof value === 'string') {
     try { return screensOf(JSON.parse(value)) } catch { return [] }
   }
   if (!Array.isArray(value)) return []
   const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined)
+  const flag = (v: unknown) => (v === true ? true : undefined)
   return value.flatMap(v => {
     const one = (typeof v === 'string' ? { path: v } : v ?? {}) as Record<string, unknown>
     const path = text(one.path)
-    return path ? [{ path, title: text(one.title), compare: text(one.compare) }] : []
+    return path ? [{ path, title: text(one.title), compare: text(one.compare), whole: flag(one.whole) }] : []
   })
 }
 

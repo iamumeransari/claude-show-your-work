@@ -368,6 +368,10 @@ export type NoticeKind = 'missing' | 'not_image' | 'broken_video' | 'no_picture'
 export type Notice = { kind: NoticeKind; title: string; text: string; message: string; prompt: string }
 
 // How a failure reads, from whatever the tools said; `path` is the person's own.
+// Claude Code's guard on Team and Enterprise logins, refusing a program run on
+// the call's own file before the call is allowed.
+export const isUnallowed = (err: unknown) => /serve an allowed call at tool\.run/.test(String((err as Error)?.message ?? err))
+
 export function noticeOf(err: unknown, path: string, homeDir = ''): Notice {
   const raw = String((err as Error)?.message ?? err)
   const shown = homeDir && path.startsWith(`${homeDir}/`) ? `~${path.slice(homeDir.length)}` : path

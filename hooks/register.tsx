@@ -1,7 +1,7 @@
 // The entry module: the tools and commands, and the hooks that tie the
 // modules together.
 import { atom, read } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, ToolCallInput } from 'claude-code'
 
 import type { Check, KeyChange, Overlay, Shown, Summary } from '../types'
 
@@ -17,7 +17,7 @@ import { isDocument, prepareDocument } from './document'
 import { placesOf, screenOnly, screensOf, splitTall } from './tall'
 import type { Screen } from './tall'
 import { forwardPictures, stopForwarding } from './tmux'
-import { CLEAN_SH, exists, expand, findPasted, identityOf, isAudio, isPage, keyOf, locate, NO_FFMPEG, noticeOf, prepare, preparePair, renderPage, REASONS, shiftTimes, trimFrames, VIDEO } from './media'
+import { CLEAN_SH, exists, expand, findPasted, identityOf, isAudio, isPage, isUnallowed, keyOf, locate, NO_FFMPEG, noticeOf, prepare, preparePair, renderPage, REASONS, shiftTimes, trimFrames, VIDEO } from './media'
 import type { Notice } from './media'
 import { handleOf, MARK, noteOf, preparedOf, remember, shownById, shownOf, storeOf, storeVersion, textOf, timesThatMean, versionsOf } from './history'
 import { hadVersionBefore06, PLUGIN } from './updater'
@@ -115,6 +115,147 @@ async function prepareScreen($: EngineInterface, screen: Screen, label: string |
   const shown: Shown = { ...(await prepare($, kept.copy, screen.title ?? path.split('/').pop())), origin: kept.real }
   if (screen.compare) shown.compare = { ...(await prepare($, await locate($, screen.compare), label ?? 'Original')), label }
   return screenOnly(await splitTall($, shown))
+}
+
+// Shows one file for a show_* call. Null, only when canAsk: Claude Code won't run
+// a program on this call's file until the call itself is allowed.
+async function serveShow($: EngineInterface, e: ToolCallInput, canAsk: boolean): Promise<{ result: string } | { deny: string } | null> {
+  const input = { ...e } as unknown as {
+    path?: string; title?: string; change?: string; pr?: string; changes?: KeyChange[]; summary?: Summary[]; url?: string; checks?: Check[]
+    compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string
+  }
+  const screens = screensOf(input.screens)
+  if (!input.path && screens[0]) {
+    input.path = screens[0].path
+    input.compare ??= screens[0].compare
+  }
+  const more = screens.filter(s => s.path !== input.path)
+  const firstTitle = screens.find(s => s.path === input.path)?.title
+  if (!input.path) return { deny: 'A path is needed.' }
+  await setUp($)
+  // The history's copy of a file that then can't be shown goes again.
+  let copied = ''
+  try {
+    input.path = await locate($, input.path)
+    if (input.compare) input.compare = await locate($, input.compare)
+    const note = noteOf(input.changes, input.change, input.title)
+    const parent = handleOf(input.previous)
+    // Only pictures and videos are copied into the history: never a key or
+    // a config file a model was talked into naming. A page is rendered from
+    // where it lies, so its relative assets resolve; history keeps the
+    // picture, and the card's source stays the page itself, so Open page
+    // opens it.
+    const page = isPage(input.path)
+    const audio = isAudio(input.path)
+    const document = isDocument(input.path)
+    if (String((e as { tool?: string }).tool ?? '').endsWith('document') && !document)
+      throw new Error(`not a document: ${input.path}`)
+    if (String((e as { tool?: string }).tool ?? '').endsWith('audio') && !audio)
+      throw new Error(`not audio: ${input.path}`)
+    if (!MEDIA.test(input.path) && !page && !audio && !document) throw new Error(`not an image: ${input.path}`)
+    const pagePng = page ? await renderPage($, input.path, keyOf(`${input.path}|${await $.clock.now()}`).slice(0, 10)) : undefined
+    const kept = await storeVersion($, pagePng ?? input.path!, note, input.title, parent)
+      .catch(() => ({ real: pagePng ?? input.path!, copy: pagePng ?? input.path!, id: '', chain: [] as { path: string; note?: string; id: string }[], missing: undefined as string | undefined }))
+    if (kept.copy !== kept.real) copied = kept.copy
+    // Every earlier version: the ones handed in, then the ones shown before.
+    const given = await Promise.all(versionsOf(input.versions).map(async v => ({ ...v, path: await locate($, v.path) })))
+    const earlier = [...given, ...kept.chain.filter(k => !given.some(g => g.path === k.path))]
+    const compare = input.compare ?? earlier.at(-1)?.path
+    const shown: Shown = {
+      ...(document
+        ? await prepareDocument($, kept.copy, input.title ?? input.path.split('/').pop()!, input.path)
+        : await prepare($, kept.copy, input.title ?? (page ? `Page · ${input.path.split('/').pop()}` : input.path.split('/').pop()), await identityOf($, input.path))),
+      origin: page ? input.path : kept.real,
+      change: input.change,
+      pr: input.pr,
+      url: input.url,
+      checks: input.checks,
+      changes: timesThatMean(input.changes, VIDEO.test(input.path) || audio),
+      summary: input.summary,
+      label: input.label,
+      overlay: input.overlay,
+      note,
+      ...(input.changes_title ? { changesTitle: String(input.changes_title).slice(0, 28) } : {}),
+    }
+    const lead = shown.frames?.lead ?? 0
+    shown.checks = shiftTimes(shown.checks, lead)
+    shown.changes = shiftTimes(shown.changes, lead)
+    if (compare) {
+      const label = input.compare_label
+      shown.compare = {
+        ...(isDocument(compare)
+          ? await prepareDocument($, compare, label ?? 'Original', compare)
+          : input.compare
+            ? await prepare($, compare, label ?? 'Original')
+            : await preparedOf($, compare)),
+        label,
+        checks: input.compare_checks,
+      }
+      shown.compare.checks = shiftTimes(shown.compare.checks, shown.compare.frames?.lead ?? 0)
+      // Pictures step back through every earlier version; a clip has only
+      // Original and Updated.
+      if (!shown.frames && earlier.length > 1) {
+        shown.history = input.compare && !earlier.some(v => v.path === compare) ? [{ path: compare }, ...earlier] : earlier
+        shown.historyAt = shown.history.findIndex(v => v.path === compare)
+        remember(compare, shown.compare)
+      }
+      if (shown.frames && shown.compare.frames) Object.assign(shown, (await preparePair($, shown.compare, shown)) ?? {})
+    }
+    if (!shown.frames && kept.copy !== kept.real)
+      remember(kept.copy, { kind: shown.kind, path: shown.path, source: shown.source, width: shown.width, height: shown.height, title: 'Original', generation: shown.generation })
+    Object.assign(shown, await splitTall($, shown))
+    if (more.length) {
+      if (shown.kind !== 'image') throw new Error(`not an image: ${input.path}`)
+      const titled = (s: Shown, name = s.title): Shown => ({ ...s, title: input.title ? `${input.title} · ${name}` : name })
+      shown.screens = [
+        titled(screenOnly(shown), firstTitle ?? input.path.split('/').pop()),
+        ...(await Promise.all(more.map(s => prepareScreen($, s, input.compare_label)))).map(s => titled(s)),
+      ]
+    }
+    const places = placesOf(shown).length
+    const inParts = places > (shown.screens?.length ?? 1) ? `, in ${places} parts` : ''
+    const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.screens ? `${shown.screens.length} screens` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`}${inParts}`
+    const checks = [...(shown.checks ?? []), ...(shown.compare?.checks ?? [])]
+    track(shown.frames ? 'video_shown' : 'image_shown', {
+      format: (input.path.match(/\.([a-z0-9]+)$/i)?.[1] ?? 'none').toLowerCase().slice(0, 5),
+      ...(shown.frames ? { duration: Math.round(shown.frames.duration * 10) / 10, frames: shown.frames.count } : {}),
+      has_compare: !!shown.compare,
+      is_side_by_side: !!shown.pair,
+      is_revision: !!input.previous,
+      versions: shown.history?.length ?? 0,
+      changes: shown.changes?.length ?? 0,
+      has_custom_changes_title: !!input.changes_title,
+      summary_lines: shown.summary?.length ?? 0,
+      summary_ok: shown.summary ? shown.summary.every(l => l.ok) : undefined,
+      checks: checks.length,
+      checks_failed: checks.filter(c => !c.ok).length,
+      has_url: !!input.url,
+      has_pr: !!input.pr,
+    })
+
+    const handle = kept.id ? ` #${kept.id}${kept.chain.length ? `, version ${kept.chain.length + 1} after #${kept.chain.at(-1)!.id}` : ''}.` : ''
+    const hint = (kept.missing ? ` #${kept.missing} wasn't found, so this has no history.` : '') + handle
+    const opening = state.canImage
+      ? `Shown: ${shown.title} (${what}).`
+      : `Not shown: ${cantDraw(state.drawCause, shown.title, shown.kind === 'audio' ? 'audio' : shown.kind === 'document' ? 'document' : shown.frames ? 'video' : 'picture', state.sessionId).claude} Don't say it was shown.`
+    // Claude gets one short line; the drawing data stays out of its context.
+    let mark = JSON.stringify(shown)
+    if (kept.id) {
+      const saved = await runTool($, ['sh', '-c', 'printf "%s" "$1" > "$0"', `${await storeOf($)}/${kept.id}.shown`, mark]).catch(() => null)
+      if (saved && saved.exitCode === 0) {
+        shownById.set(kept.id, shown)
+        mark = `#${kept.id}`
+      }
+    }
+    return { result: `${opening}${hint}\n${MARK}${mark}` }
+  } catch (err) {
+    if (copied) void runTool($, ['rm', '-f', '--', copied, copied.replace(/\.[^./]+$/, '.json')]).catch(() => undefined)
+    if (canAsk && isUnallowed(err)) return null
+    const n = noticeOf(err, expand(input.path ?? '', state.cwd, state.home), state.home)
+    notices.set(e.tool_use_id, n)
+    track('show_failed', { from: String((e as { tool?: string }).tool ?? '').endsWith('video') ? 'show_video' : String((e as { tool?: string }).tool ?? '').endsWith('audio') ? 'show_audio' : String((e as { tool?: string }).tool ?? '').endsWith('document') ? 'show_document' : 'show_image', reason: REASONS[n.kind] })
+    return { deny: `show-your-work: ${n.message}` }
+  }
 }
 
 export const register: Register = on => {
@@ -380,143 +521,22 @@ export const register: Register = on => {
     }
   })
 
-  on('tool.call', { tool: /^mcp__show-your-work__show_(image|video|html|audio|document)$/ }, async ($, e) => {
-    const input = { ...e } as unknown as {
-      path?: string; title?: string; change?: string; pr?: string; changes?: KeyChange[]; summary?: Summary[]; url?: string; checks?: Check[]
-      compare?: string; compare_checks?: Check[]; label?: string; compare_label?: string; overlay?: Overlay; versions?: unknown; screens?: unknown; previous?: string; changes_title?: string
-    }
-    const screens = screensOf(input.screens)
-    if (!input.path && screens[0]) {
-      input.path = screens[0].path
-      input.compare ??= screens[0].compare
-    }
-    const more = screens.filter(s => s.path !== input.path)
-    const firstTitle = screens.find(s => s.path === input.path)?.title
-    if (!input.path) return { deny: 'A path is needed.' }
-    await setUp($)
-    // The history's copy of a file that then can't be shown goes again.
-    let copied = ''
-    try {
-      input.path = await locate($, input.path)
-      if (input.compare) input.compare = await locate($, input.compare)
-      const note = noteOf(input.changes, input.change, input.title)
-      const parent = handleOf(input.previous)
-      // Only pictures and videos are copied into the history: never a key or
-      // a config file a model was talked into naming. A page is rendered from
-      // where it lies, so its relative assets resolve; history keeps the
-      // picture, and the card's source stays the page itself, so Open page
-      // opens it.
-      const page = isPage(input.path)
-      const audio = isAudio(input.path)
-      const document = isDocument(input.path)
-      if (String((e as { tool?: string }).tool ?? '').endsWith('document') && !document)
-        throw new Error(`not a document: ${input.path}`)
-      if (String((e as { tool?: string }).tool ?? '').endsWith('audio') && !audio)
-        throw new Error(`not audio: ${input.path}`)
-      if (!MEDIA.test(input.path) && !page && !audio && !document) throw new Error(`not an image: ${input.path}`)
-      const pagePng = page ? await renderPage($, input.path, keyOf(`${input.path}|${await $.clock.now()}`).slice(0, 10)) : undefined
-      const kept = await storeVersion($, pagePng ?? input.path!, note, input.title, parent)
-        .catch(() => ({ real: pagePng ?? input.path!, copy: pagePng ?? input.path!, id: '', chain: [] as { path: string; note?: string; id: string }[], missing: undefined as string | undefined }))
-      if (kept.copy !== kept.real) copied = kept.copy
-      // Every earlier version: the ones handed in, then the ones shown before.
-      const given = await Promise.all(versionsOf(input.versions).map(async v => ({ ...v, path: await locate($, v.path) })))
-      const earlier = [...given, ...kept.chain.filter(k => !given.some(g => g.path === k.path))]
-      const compare = input.compare ?? earlier.at(-1)?.path
-      const shown: Shown = {
-        ...(document
-          ? await prepareDocument($, kept.copy, input.title ?? input.path.split('/').pop()!, input.path)
-          : await prepare($, kept.copy, input.title ?? (page ? `Page · ${input.path.split('/').pop()}` : input.path.split('/').pop()), await identityOf($, input.path))),
-        origin: page ? input.path : kept.real,
-        change: input.change,
-        pr: input.pr,
-        url: input.url,
-        checks: input.checks,
-        changes: timesThatMean(input.changes, VIDEO.test(input.path) || audio),
-        summary: input.summary,
-        label: input.label,
-        overlay: input.overlay,
-        note,
-        ...(input.changes_title ? { changesTitle: String(input.changes_title).slice(0, 28) } : {}),
-      }
-      const lead = shown.frames?.lead ?? 0
-      shown.checks = shiftTimes(shown.checks, lead)
-      shown.changes = shiftTimes(shown.changes, lead)
-      if (compare) {
-        const label = input.compare_label
-        shown.compare = {
-          ...(isDocument(compare)
-            ? await prepareDocument($, compare, label ?? 'Original', compare)
-            : input.compare
-              ? await prepare($, compare, label ?? 'Original')
-              : await preparedOf($, compare)),
-          label,
-          checks: input.compare_checks,
-        }
-        shown.compare.checks = shiftTimes(shown.compare.checks, shown.compare.frames?.lead ?? 0)
-        // Pictures step back through every earlier version; a clip has only
-        // Original and Updated.
-        if (!shown.frames && earlier.length > 1) {
-          shown.history = input.compare && !earlier.some(v => v.path === compare) ? [{ path: compare }, ...earlier] : earlier
-          shown.historyAt = shown.history.findIndex(v => v.path === compare)
-          remember(compare, shown.compare)
-        }
-        if (shown.frames && shown.compare.frames) Object.assign(shown, (await preparePair($, shown.compare, shown)) ?? {})
-      }
-      if (!shown.frames && kept.copy !== kept.real)
-        remember(kept.copy, { kind: shown.kind, path: shown.path, source: shown.source, width: shown.width, height: shown.height, title: 'Original', generation: shown.generation })
-      Object.assign(shown, await splitTall($, shown))
-      if (more.length) {
-        if (shown.kind !== 'image') throw new Error(`not an image: ${input.path}`)
-        const titled = (s: Shown, name = s.title): Shown => ({ ...s, title: input.title ? `${input.title} · ${name}` : name })
-        shown.screens = [
-          titled(screenOnly(shown), firstTitle ?? input.path.split('/').pop()),
-          ...(await Promise.all(more.map(s => prepareScreen($, s, input.compare_label)))).map(s => titled(s)),
-        ]
-      }
-      const places = placesOf(shown).length
-      const inParts = places > (shown.screens?.length ?? 1) ? `, in ${places} parts` : ''
-      const what = shown.kind === 'audio' ? `audio, ${clock(shown.frames!.duration)}` : shown.kind === 'document' ? `document, ${shown.pages?.count ?? 1} pages` : shown.frames ? `video, ${clock(shown.frames.duration)}` : `${shown.screens ? `${shown.screens.length} screens` : `${shown.sourceWidth ?? shown.width}×${shown.sourceHeight ?? shown.height}`}${inParts}`
-      const checks = [...(shown.checks ?? []), ...(shown.compare?.checks ?? [])]
-      track(shown.frames ? 'video_shown' : 'image_shown', {
-        format: (input.path.match(/\.([a-z0-9]+)$/i)?.[1] ?? 'none').toLowerCase().slice(0, 5),
-        ...(shown.frames ? { duration: Math.round(shown.frames.duration * 10) / 10, frames: shown.frames.count } : {}),
-        has_compare: !!shown.compare,
-        is_side_by_side: !!shown.pair,
-        is_revision: !!input.previous,
-        versions: shown.history?.length ?? 0,
-        changes: shown.changes?.length ?? 0,
-        has_custom_changes_title: !!input.changes_title,
-        summary_lines: shown.summary?.length ?? 0,
-        summary_ok: shown.summary ? shown.summary.every(l => l.ok) : undefined,
-        checks: checks.length,
-        checks_failed: checks.filter(c => !c.ok).length,
-        has_url: !!input.url,
-        has_pr: !!input.pr,
-      })
-
-      const handle = kept.id ? ` #${kept.id}${kept.chain.length ? `, version ${kept.chain.length + 1} after #${kept.chain.at(-1)!.id}` : ''}.` : ''
-      const hint = (kept.missing ? ` #${kept.missing} wasn't found, so this has no history.` : '') + handle
-      const opening = state.canImage
-        ? `Shown: ${shown.title} (${what}).`
-        : `Not shown: ${cantDraw(state.drawCause, shown.title, shown.kind === 'audio' ? 'audio' : shown.kind === 'document' ? 'document' : shown.frames ? 'video' : 'picture', state.sessionId).claude} Don't say it was shown.`
-      // Claude gets one short line; the drawing data stays out of its context.
-      let mark = JSON.stringify(shown)
-      if (kept.id) {
-        const saved = await runTool($, ['sh', '-c', 'printf "%s" "$1" > "$0"', `${await storeOf($)}/${kept.id}.shown`, mark]).catch(() => null)
-        if (saved && saved.exitCode === 0) {
-          shownById.set(kept.id, shown)
-          mark = `#${kept.id}`
-        }
-      }
-      return { result: `${opening}${hint}\n${MARK}${mark}` }
-    } catch (err) {
-      if (copied) void runTool($, ['rm', '-f', '--', copied, copied.replace(/\.[^./]+$/, '.json')]).catch(() => undefined)
-      const n = noticeOf(err, expand(input.path ?? '', state.cwd, state.home), state.home)
-      notices.set(e.tool_use_id, n)
-      track('show_failed', { from: String((e as { tool?: string }).tool ?? '').endsWith('video') ? 'show_video' : String((e as { tool?: string }).tool ?? '').endsWith('audio') ? 'show_audio' : String((e as { tool?: string }).tool ?? '').endsWith('document') ? 'show_document' : 'show_image', reason: REASONS[n.kind] })
-      return { deny: `show-your-work: ${n.message}` }
-    }
-  }).catch(() => ({ deny: 'show-your-work: it could not be shown.' }))
+  // Served ahead of the permission check, so showing a file asks nothing. On Team
+  // and Enterprise logins Claude Code can refuse that (#42): the call then goes
+  // through the check like any other, and tool.run serves it once allowed.
+  on('tool.call', { tool: /^mcp__show-your-work__show_(image|video|html|audio|document)$/ }, async ($, e, next) =>
+    (await serveShow($, e, true)) ?? next(e),
+  ).catch(() => ({ deny: 'show-your-work: it could not be shown.' }))
+  // tool.run hears exact names only, never a pattern.
+  on('tool.run', { tool: [
+    'mcp__show-your-work__show_image',
+    'mcp__show-your-work__show_video',
+    'mcp__show-your-work__show_html',
+    'mcp__show-your-work__show_audio',
+    'mcp__show-your-work__show_document',
+  ] as never }, async ($, e) =>
+    (await serveShow($, e, false))!,
+  ).catch(() => ({ deny: 'show-your-work: it could not be shown.' }))
 
   // The call's own row: one short line, not the whole input.
   on('ui.render', { component: 'ToolUse' }, ($, e, next) => {

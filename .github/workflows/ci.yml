@@ -28,14 +28,14 @@ jobs:
       - name: Test the bundle step
         run: node --test tools/bundle.test.mjs tools/trim.test.mjs
 
-      # 2.1.286 is the oldest Claude Code the plugin supports (README, Install).
+      # 2.1.326 is the oldest Claude Code the plugin supports (README, Install).
       - name: Validate and test on the oldest supported Claude Code
         run: |
-          npx --yes @anthropic-ai/claude-code@2.1.286 plugin validate .
-          npx --yes @anthropic-ai/claude-code@2.1.286 plugin test .
+          npx --yes @anthropic-ai/claude-code@2.1.326 plugin validate .
+          npx --yes @anthropic-ai/claude-code@2.1.326 plugin test .
 
       - name: Install Claude Code
-        run: npm install --global @anthropic-ai/claude-code@2.1.299
+        run: npm install --global @anthropic-ai/claude-code@2.1.358
 
       - name: Validate the plugin
         run: claude plugin validate .

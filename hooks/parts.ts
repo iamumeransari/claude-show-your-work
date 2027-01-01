@@ -12,6 +12,16 @@ const STRETCH = 1.1
 // Widths of phone screenshots, in points and in pixels.
 const isPhone = (width: number) => width <= 500 || PHONE_WIDTHS.has(width)
 
+// A single screen is shown whole, never cut into parts: a phone, or any
+// portrait capture no wider than a tablet or a design frame (DEVICE_MAX) and no
+// more than ~2.6 of its own widths tall. Only a clearly longer scroll — a web
+// page, a document — is split. At a desktop width (above DEVICE_MAX) one screen
+// is short, so the same picture is a page past ~1.5 widths. App mockups exported
+// at an unusual width used to miss the phone list, fall through to the desktop
+// rule, and get sliced like a long page even though they are one screen.
+const DEVICE_MAX = 1200
+const isSingleScreen = (width: number, height: number) => height <= width * (width <= DEVICE_MAX ? 2.6 : 1.5)
+
 // The height of the screen a page this wide was taken on.
 export const screenHeight = (width: number) => Math.round(width * (isPhone(width) ? 2.17 : 0.625))
 
@@ -56,7 +66,7 @@ function cleanCut(gaps: Gap[], from: number, to: number, ideal: number, screen: 
 export function planCuts(width: number, height: number, gaps: Gap[]): Cut[] {
   const screen = screenHeight(width)
   const isPage = height > width * 2.6
-  if (height <= width * (isPhone(width) ? 2.6 : 1.5)) return []
+  if (isSingleScreen(width, height)) return []
   const cuts: Cut[] = []
   for (let top = 0; top < height; ) {
     const left = height - top
